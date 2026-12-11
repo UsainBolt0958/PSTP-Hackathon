@@ -3,11 +3,17 @@ const SIM = 60;          // simulation speed: 1 real sec = 60 sim sec (remove wh
 const REC = 80;          // recommended charge %
 const NOON = [11, 14];   // solar noon window (hours)
 const KEY = 'ev_db_v2';
+const supabaseClient = window.supabase && window.SUPABASE_CONFIG
+  ? window.supabase.createClient(window.SUPABASE_CONFIG.url, window.SUPABASE_CONFIG.publishableKey)
+  : null;
 
 /* ============ STORE (swap load/save for backend calls) ============ */
-const empty = () => ({stations:[], queue:[], sessions:[], alerts:[], notices:[], revenue:[]});
+const empty = () => ({stations:[], queue:[], sessions:[], alerts:[], notices:[], revenue:[], driverProfiles:{}});
 let db = empty();
-function load(){ try{ db = Object.assign(empty(), JSON.parse(localStorage.getItem(KEY)||'{}')); }catch(e){ db = empty(); } }
+function load(){
+  try{ db = Object.assign(empty(), JSON.parse(localStorage.getItem(KEY)||'{}')); }catch(e){ db = empty(); }
+  if(!db.driverProfiles || typeof db.driverProfiles!=='object') db.driverProfiles={};
+}
 function save(){ localStorage.setItem(KEY, JSON.stringify(db)); }
 load();
 
@@ -20,16 +26,86 @@ const num = id => { const v=val(id); return v===''?NaN:Number(v); };
 const money = n => (Math.round(n*100)/100).toFixed(2);
 const st = id => db.stations.find(s=>s.id===id);
 const same = (a,b) => a.trim().toLowerCase()===b.trim().toLowerCase();
-let auth = JSON.parse(sessionStorage.getItem('auth')||'null');
+let auth = null;
 let pv = null;           // user's station preview {stationId, type, model, km}
-let userVehicleType = 'Car';
+let userLocation = null;
 let selectedLoginRole = '';
+let activeSection = null;
+let selectedVehicleCategory = 'Car';
+let vehiclePhotoIndex = null;
+let stationMap = null;
+let stationMarkers = null;
+let pendingSlotLocation = null;
+let slotMapPendingMarker = null;
 const PORTAL_ROLES=[
   {id:'user',icon:'car-front',title:'EV Driver',description:'Find a charger'},
   {id:'admin',icon:'plug-zap',title:'Station Admin',description:'Manage a station'},
   {id:'head',icon:'building-2',title:'City Super Admin',description:'Oversee the network'}
 ];
-function setAuth(a){ auth=a; a?sessionStorage.setItem('auth',JSON.stringify(a)):sessionStorage.removeItem('auth'); }
+const VEHICLE_CATALOG={
+  Car:[
+    {name:'Ohmies Volt S',battery:'64 kWh',range:'420 km',note:'Long-range demo sedan',image:'the%20homies/c1.jpeg'},
+    {name:'Ohmies Urban E2',battery:'45 kWh',range:'315 km',note:'Compact city demo',image:'the%20homies/c2.jpeg'},
+    {name:'Ohmies Trail X',battery:'72 kWh',range:'460 km',note:'All-road demo crossover',image:'the%20homies/c3.jpeg'},
+    {name:'Ohmies Metro 4',battery:'38 kWh',range:'270 km',note:'Everyday city demo',image:'the%20homies/c4.jpeg'},
+    {name:'Ohmies Tourer GT',battery:'78 kWh',range:'510 km',note:'Touring demo model',image:'the%20homies/c5.jpeg'},
+    {name:'Ohmies Mini E',battery:'32 kWh',range:'230 km',note:'Small-footprint demo',image:'the%20homies/c6.jpeg'}
+  ],
+  Scooty:[
+    {name:'Ohmies Glide 450',battery:'3.7 kWh',range:'145 km',note:'City commuter demo',image:'the%20homies/s1.jpeg'},
+    {name:'Ohmies Sprint Pro',battery:'4.2 kWh',range:'165 km',note:'Extended-range demo',image:'the%20homies/s2.jpeg'},
+    {name:'Ohmies Loop S',battery:'3.2 kWh',range:'125 km',note:'Lightweight demo',image:'the%20homies/s3.jpeg'},
+    {name:'Ohmies Classic E',battery:'3.5 kWh',range:'135 km',note:'Comfort commuter demo',image:'the%20homies/s4.jpeg'}
+  ],
+  Bike:[
+    {name:'Ohmies City E-bike',battery:'0.7 kWh',range:'85 km',note:'Pedal-assist demo model',image:''}
+  ]
+};
+const VEHICLE_CATEGORIES=[
+  {type:'Car',icon:'car-front',label:'Electric cars'},
+  {type:'Scooty',icon:'bike',label:'Electric scooties'},
+  {type:'Bike',icon:'bike',label:'Electric bikes'}
+];
+const driverProfile = (name=auth?.name) => name && db.driverProfiles ? db.driverProfiles[name]||null : null;
+if(auth?.role==='user'&&driverProfile()) selectedVehicleCategory=driverProfile().type;
+function setAuth(a){ auth=a; }
+async function restoreAuth(session){
+  if(!session?.user) { setAuth(null); return; }
+  const {data,error}=await supabaseClient
+    .from('profiles')
+    .select('id,email,full_name,role,city,station_id')
+    .eq('id',session.user.id)
+    .single();
+  if(error) throw new Error(`Could not load your profile. Run supabase/schema.sql in the Supabase SQL Editor. ${error.message}`);
+  const requestedRole=sessionStorage.getItem('requested_role');
+  sessionStorage.removeItem('requested_role');
+  setAuth({
+    id:data.id,
+    email:data.email,
+    name:data.full_name||data.email,
+    role:data.role,
+    city:data.city,
+    stationId:data.station_id
+  });
+  if(requestedRole&&requestedRole!==data.role){
+    say(`This account is registered as ${PORTAL_ROLES.find(x=>x.id===data.role)?.title||data.role}. Contact an administrator to change access.`,1);
+  }
+  if(data.role==='user'&&!driverProfile()) activeSection='driver-vehicle-setup';
+}
+async function initializeAuth(){
+  if(!supabaseClient) return;
+  const {data,error}=await supabaseClient.auth.getSession();
+  if(error) throw new Error(`Could not restore Supabase session. ${error.message}`);
+  if(data.session) await restoreAuth(data.session);
+  supabaseClient.auth.onAuthStateChange((event,session)=>{
+    if(event==='SIGNED_OUT'){
+      setAuth(null);
+      render();
+      return;
+    }
+    if(session) restoreAuth(session).then(render).catch(error=>say(error.message,1));
+  });
+}
 function say(t, bad){
   const d=document.createElement('div'); d.className=bad?'t-bad':'t-ok'; d.textContent=t;
   $('toast').appendChild(d); setTimeout(()=>d.remove(), 4000);
@@ -113,31 +189,63 @@ function nearest(type, model, lat, lng){
 const actions = {
   /* login */
   selectLoginRole(el){ selectedLoginRole=el.value; return 'nosave'; },
-  googleLogin(){
+  async googleLogin(){
     const role=selectedLoginRole;
     if(!role) return say('Choose a portal before continuing with Google.',1);
-    const name=role==='admin'?'Demo Station Admin':role==='head'?'Demo City Admin':'Demo EV Driver';
-    const session={role,name};
-    if(role==='head') session.city='Hubballi-Dharwad';
-    if(role==='admin'){
-      let station=db.stations.find(s=>same(s.admin,name));
-      if(!station){
-        station={
-          id:uid(), city:'Hubballi-Dharwad', name:'Demo Charging Hub',
-          lat:15.3647, lng:75.124, admin:name,
-          models:[{id:uid(),type:'Car',name:'Demo Electric Car',kwh:60}],
-          slots:[{id:uid(),name:'Bay 01',kw:60,status:'ok'}],
-          variants:[{id:uid(),name:'Standard',price:18}],
-          costPerKwh:18,noonDiscount:0
-        };
-        db.stations.push(station);
-      }
-      session.stationId=station.id;
-    }
-    setAuth(session);
+    if(!supabaseClient) return say('Supabase is not configured. Check supabase-config.js and reload.',1);
+    if(location.protocol==='file:') return say('Open this app from localhost (HTTP) to use Google sign-in.',1);
+    sessionStorage.setItem('requested_role',role);
+    const {error}=await supabaseClient.auth.signInWithOAuth({
+      provider:'google',
+      options:{redirectTo:window.location.origin}
+    });
+    if(error) throw new Error(`Google sign-in failed. ${error.message}`);
+    return 'skip';
   },
-  selectVehicle(el){ userVehicleType=el.dataset.type; pv=null; return 'nosave'; },
-  logout(){ setAuth(null); selectedLoginRole=''; pv=null; },
+  selectVehicleCategory(el){
+    if(!VEHICLE_CATALOG[el.dataset.type]) return 'skip';
+    selectedVehicleCategory=el.dataset.type;
+    vehiclePhotoIndex=el.dataset.type==='Car'?0:null;
+    return 'nosave';
+  },
+  saveVehicle(el){
+    const type=el.dataset.type, model=VEHICLE_CATALOG[type]?.[Number(el.dataset.index)];
+    if(!auth||auth.role!=='user'||!model) return say('Choose a vehicle model first.',1);
+    db.driverProfiles[auth.name]={type,name:model.name,battery:model.battery,range:model.range,note:model.note,image:model.image};
+    pv=null;
+    activeSection='driver-booking';
+    say(`${model.name} saved to your account.`);
+  },
+  scrollVehicleModels(el){
+    const track=$('vehicle-model-track');
+    if(track) track.scrollBy({left:Number(el.dataset.direction||1)*Math.max(260,track.clientWidth*.75),behavior:'smooth'});
+    return 'skip';
+  },
+  openVehiclePhoto(el){
+    const type=el.dataset.type, index=Number(el.dataset.index);
+    if(!VEHICLE_CATALOG[type]?.[index]) return 'skip';
+    selectedVehicleCategory=type;
+    vehiclePhotoIndex=index;
+    return 'nosave';
+  },
+  moveVehiclePhoto(el){
+    const models=VEHICLE_CATALOG[selectedVehicleCategory]||[];
+    if(models.length) vehiclePhotoIndex=(Number(vehiclePhotoIndex)+Number(el.dataset.direction)+models.length)%models.length;
+    return 'nosave';
+  },
+  selectVehiclePhoto(el){
+    const index=Number(el.dataset.index);
+    if(VEHICLE_CATALOG[selectedVehicleCategory]?.[index]) vehiclePhotoIndex=index;
+    return 'nosave';
+  },
+  closeVehiclePhoto(){ vehiclePhotoIndex=null; return 'nosave'; },
+  async logout(){
+    if(supabaseClient){
+      const {error}=await supabaseClient.auth.signOut();
+      if(error) throw new Error(`Could not sign out. ${error.message}`);
+    }
+    setAuth(null); selectedLoginRole=''; pv=null; userLocation=null; vehiclePhotoIndex=null;
+  },
 
   /* Head Admin */
   geoHead(){ geo('sLat','sLng'); return 'skip'; },
@@ -159,7 +267,7 @@ const actions = {
   },
 
   /* Admin */
-  pickStation(){ auth.stationId=val('stSel'); setAuth(auth); return 'nosave'; },
+  pickStation(){ auth.stationId=val('stSel'); pendingSlotLocation=null; setAuth(auth); return 'nosave'; },
   geoAdmin(){ geo('aLat','aLng'); return 'skip'; },
   saveLoc(){
     const lat=num('aLat'), lng=num('aLng');
@@ -177,7 +285,17 @@ const actions = {
     const S=st(auth.stationId), name=val('slName'), kw=num('slKw');
     if(!name||!(kw>0)) return say('Slot name and power kW (> 0) required',1);
     if(S.slots.some(x=>same(x.name,name))) return say('Slot name already exists',1);
-    S.slots.push({id:uid(), name, kw, status:'ok'}); pump(S.id);
+    const slot={id:uid(),name,kw,status:'ok'};
+    if(pendingSlotLocation) Object.assign(slot,pendingSlotLocation);
+    S.slots.push(slot);
+    pendingSlotLocation=null;
+    pump(S.id);
+  },
+  clearSlotLocation(){
+    pendingSlotLocation=null;
+    if(slotMapPendingMarker&&stationMap) stationMap.removeLayer(slotMapPendingMarker);
+    slotMapPendingMarker=null;
+    return 'nosave';
   },
   delSlot(el){
     const S=st(auth.stationId);
@@ -209,11 +327,37 @@ const actions = {
 
   /* User */
   rerender(){ pv=null; return 'nosave'; },
-  geoUser(){ geo('uLat','uLng'); return 'skip'; },
+  geoUser(){
+    userLocation=null;
+    const status=$('user-location-status');
+    refreshStationMap();
+    if(!navigator.geolocation){
+      if(status) status.textContent='Location access is not available in this browser.';
+      say('Location API not available in this browser',1);
+      return 'skip';
+    }
+    if(status) status.textContent='Requesting location permission...';
+    navigator.geolocation.getCurrentPosition(
+      p=>{
+        userLocation={lat:p.coords.latitude,lng:p.coords.longitude};
+        if($('user-location-status')) $('user-location-status').textContent='Your location is ready.';
+        refreshStationMap();
+        say('Your location is ready.');
+      },
+      ()=>{
+        if($('user-location-status')) $('user-location-status').textContent='Location permission was denied or unavailable.';
+        say('Could not access your location. Check browser permission and try again.',1);
+      },
+      {enableHighAccuracy:true,timeout:10000,maximumAge:60000}
+    );
+    return 'skip';
+  },
   findStation(){
-    const type=val('uType'), model=val('uModel'), lat=num('uLat'), lng=num('uLng');
+    const type=driverProfile()?.type, model=val('uModel');
+    if(!type) return say('Choose and save a vehicle before searching for stations.',1);
     if(!model) return say('No vehicle models available. Admin must add models first.',1);
-    if(isNaN(lat)||isNaN(lng)||!validLL(lat,lng)) return say('Enter your location or use the Location API',1);
+    if(!userLocation) return say('Select Your location to allow access before searching.',1);
+    const {lat,lng}=userLocation;
     const S=nearest(type,model,lat,lng);
     if(!S) return say('No station with charging slots offers this model',1);
     pv={stationId:S.id,type,model,km:dist(lat,lng,S.lat,S.lng)};
@@ -253,18 +397,42 @@ const actions = {
   clearNotes(){ db.notices=db.notices.filter(n=>n.user!==auth.name); }
 };
 
-function run(el, name){
+async function run(el, name){
   load();
-  const r=actions[name](el);
-  if(r==='skip') return;
-  if(r!=='nosave') save();
-  render();
+  try{
+    const r=await actions[name](el);
+    if(r==='skip') return;
+    if(r!=='nosave') save();
+    render();
+  }catch(error){
+    say(error.message||'The action could not be completed.',1);
+  }
 }
-document.addEventListener('click', e=>{ const el=e.target.closest('[data-a]'); if(el) run(el, el.dataset.a); });
+document.addEventListener('click', e=>{
+  if(e.target===e.currentTarget.querySelector('.vehicle-lightbox-backdrop')){
+    run(e.target,'closeVehiclePhoto'); return;
+  }
+  const section=e.target.closest('[data-section]');
+  if(section){
+    if(section.dataset.section==='driver-vehicle-setup'&&auth?.role==='user') selectedVehicleCategory=driverProfile()?.type||'Car';
+    activeSection=section.dataset.section; render(); return;
+  }
+  const el=e.target.closest('[data-a]');
+  if(el) run(el, el.dataset.a);
+});
+document.addEventListener('keydown', e=>{
+  if(vehiclePhotoIndex===null) return;
+  if(e.key==='Escape'){ vehiclePhotoIndex=null; render(); }
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    const models=VEHICLE_CATALOG[selectedVehicleCategory]||[];
+    if(models.length){ vehiclePhotoIndex=(vehiclePhotoIndex+(e.key==='ArrowLeft'?-1:1)+models.length)%models.length; render(); }
+  }
+});
 document.addEventListener('change', e=>{ const el=e.target.closest('[data-c]'); if(el) run(el, el.dataset.c); });
 window.addEventListener('storage', e=>{
   if(e.key!==KEY) return; load();
   if(!/INPUT|SELECT/.test(document.activeElement.tagName)) render();
+  else refreshStationMap();
 });
 
 /* ============ VIEWS ============ */
@@ -291,67 +459,85 @@ function loginView(){
 function headView(){
   const mine=db.stations.filter(s=>s.city===auth.city);
   const total=mine.reduce((a,s)=>a+stationRev(s.id),0);
-  return `<section><h3>City: ${esc(auth.city)} - total revenue ${money(total)}</h3></section>
-  <section><h3>Create new station</h3>
+  return `<section id="city-overview"><span class="section-eyebrow">NETWORK OVERVIEW</span><h3>City: ${esc(auth.city)} - total revenue ${money(total)}</h3></section>
+  <section id="create-station"><h3>Create new station</h3>
   <input id="sName" placeholder="Station name">
   <input id="sLat" placeholder="Latitude" size="10"><input id="sLng" placeholder="Longitude" size="10">
   <button class="sec" data-a="geoHead">Select via Location API</button>
   <button data-a="createStation">Create station</button></section>
-  <section><h3>Stations &amp; Admins</h3>
-  ${mine.length?`<table><tr><th>Station</th><th>Location</th><th>Slots</th><th>Admin</th><th>Revenue</th><th></th></tr>${mine.map(s=>`
+  <section id="city-stations"><h3>Stations &amp; Admins</h3>
+  ${mine.length?`<div class="table-scroll"><table><tr><th>Station</th><th>Location</th><th>Slots</th><th>Admin</th><th>Revenue</th><th></th></tr>${mine.map(s=>`
   <tr><td>${esc(s.name)}</td><td>${s.lat}, ${s.lng}</td>
   <td>${s.slots.length} ${db.alerts.some(a=>a.stationId===s.id&&!a.resolved)?badge('alert','bad'):''}</td>
   <td><input id="adm_${s.id}" value="${esc(s.admin)}" placeholder="Admin name" size="12"><button data-a="assignAdmin" data-id="${s.id}">Assign</button></td>
-  <td>${money(stationRev(s.id))}</td><td><button class="del" data-a="delStation" data-id="${s.id}">Delete</button></td></tr>`).join('')}</table>`:'No stations in this city yet.'}</section>`;
+  <td>${money(stationRev(s.id))}</td><td><button class="del" data-a="delStation" data-id="${s.id}">Delete</button></td></tr>`).join('')}</table></div>`:'No stations in this city yet.'}</section>`;
 }
 
 function adminView(){
   const mine=db.stations.filter(s=>same(s.admin,auth.name));
   const S=mine.find(s=>s.id===auth.stationId)||mine[0];
-  if(!S) return '<section>You are no longer assigned to any station.</section>';
+  if(!S) return '<section id="station-overview">You are no longer assigned to any station.</section>';
   auth.stationId=S.id;
   const q=db.queue.filter(x=>x.stationId===S.id);
   const al=db.alerts.filter(a=>a.stationId===S.id&&!a.resolved);
   const act=db.sessions.filter(s=>s.stationId===S.id&&active(s));
-  return `<section><h3>${esc(S.name)} (${esc(S.city)}) - revenue ${money(stationRev(S.id))}</h3>
+  return `<section id="station-overview"><h3>${esc(S.name)} (${esc(S.city)}) - revenue ${money(stationRev(S.id))}</h3>
   ${mine.length>1?`<select id="stSel" data-c="pickStation">${mine.map(s=>`<option value="${s.id}" ${s.id===S.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select>`:''}
-  Location <input id="aLat" value="${S.lat}" size="10"><input id="aLng" value="${S.lng}" size="10">
-  <button class="sec" data-a="geoAdmin">Location API</button><button data-a="saveLoc">Save</button></section>
+  <div class="location-form">
+    <label>Latitude<input id="aLat" value="${S.lat}" inputmode="decimal"></label>
+    <label>Longitude<input id="aLng" value="${S.lng}" inputmode="decimal"></label>
+    <div class="form-actions"><button class="sec" data-a="geoAdmin">Use my location</button><button data-a="saveLoc">Save location</button></div>
+  </div></section>
 
-  <section><h3>Maintenance alerts</h3>
-  ${al.length?al.map(a=>`<div class="bad">${esc(a.msg)} <button data-a="resolve" data-id="${a.id}">Mark resolved</button></div>`).join(''):'<span class="muted">No alerts</span>'}</section>
+  <section id="maintenance-alerts"><h3>Maintenance alerts</h3>
+  ${al.length?al.map(a=>`<div class="maintenance-entry bad">${esc(a.msg)} <button data-a="resolve" data-id="${a.id}">Mark resolved</button></div>`).join(''):'<span class="muted">No alerts</span>'}</section>
 
-  <section><h3>Vehicle models</h3>
-  <select id="mType"><option>Car</option><option>Scooty</option><option>Bike</option></select>
-  <input id="mName" placeholder="Model name"><input id="mKwh" placeholder="Battery kWh" size="10">
-  <button data-a="addModel">Add</button>
-  <table>${S.models.map(m=>`<tr><td>${m.type}</td><td>${esc(m.name)}</td><td>${m.kwh} kWh</td><td><button class="del" data-a="delModel" data-id="${m.id}">Remove</button></td></tr>`).join('')}</table></section>
+  <section id="vehicle-models"><h3>Vehicle models</h3>
+  <div class="section-form model-form">
+    <select id="mType" aria-label="Vehicle type"><option>Car</option><option>Scooty</option><option>Bike</option></select>
+    <input id="mName" placeholder="Model name"><input id="mKwh" placeholder="Battery capacity (kWh)" inputmode="decimal">
+    <button data-a="addModel">Add model</button>
+  </div>
+  <div class="table-scroll"><table>${S.models.map(m=>`<tr><td>${m.type}</td><td>${esc(m.name)}</td><td>${m.kwh} kWh</td><td><button class="del" data-a="delModel" data-id="${m.id}">Remove</button></td></tr>`).join('')}</table></div></section>
 
-  <section><h3>Charging slots</h3>
-  <input id="slName" placeholder="Slot / port name"><input id="slKw" placeholder="Power kW" size="10">
-  <button data-a="addSlot">Add</button>
-  <table>${S.slots.map(sl=>`<tr><td>${esc(sl.name)}</td><td>${sl.kw} kW</td>
+  <section id="charging-slots"><h3>Charging slots</h3>
+  <div class="slot-map-panel">
+    <div class="slot-map-heading"><div><span class="section-eyebrow">PLACE A CHARGING PORT</span><p id="slot-map-status">Click on the map to set the new slot location. Location is optional.</p></div>
+      <button type="button" class="sec" data-a="clearSlotLocation">Clear selection</button>
+    </div>
+    <div id="admin-slot-map" role="region" aria-label="Map for selecting a charging slot location"></div>
+  </div>
+  <div class="section-form slot-form">
+    <input id="slName" placeholder="Slot / port name"><input id="slKw" placeholder="Power (kW)" inputmode="decimal">
+    <button data-a="addSlot">Add charging slot</button>
+  </div>
+  <div class="table-scroll"><table><thead><tr><th>Slot</th><th>Power</th><th>Status</th><th>Map point</th><th>Actions</th></tr></thead><tbody>${S.slots.map(sl=>`<tr><td>${esc(sl.name)}</td><td>${sl.kw} kW</td>
   <td>${sl.status==='maint'?badge('needs maintenance','bad'):slotBusy(S.id,sl.id)?badge('in use','busy'):badge('free','free')}</td>
+  <td>${sl.lat!=null&&sl.lng!=null&&validLL(Number(sl.lat),Number(sl.lng))?badge('mapped','free'):badge('not set')}</td>
   <td>${sl.status==='maint'
      ?`<button class="sec" data-a="health" data-id="${sl.id}" data-m="0">Port OK</button>`
      :`<button class="sec" data-a="health" data-id="${sl.id}" data-m="1">Health check: report issue</button>`}
-  <button class="del" data-a="delSlot" data-id="${sl.id}">Remove</button></td></tr>`).join('')}</table></section>
+  <button class="del" data-a="delSlot" data-id="${sl.id}">Remove</button></td></tr>`).join('')}</tbody></table></div></section>
 
-  <section><h3>Costs &amp; charging variants</h3>
-  Base price/kWh <input id="cKwh" value="${S.costPerKwh}" size="6">
-  Solar noon discount % (${NOON[0]}:00-${NOON[1]}:00) <input id="cNoon" value="${S.noonDiscount}" size="4">
-  <button data-a="saveCost">Save</button><br>
-  <input id="vName" placeholder="Variant name (e.g. Fast)"><input id="vPrice" placeholder="Price/kWh" size="10">
-  <button data-a="addVariant">Add variant</button>
-  <table>${S.variants.map(v=>`<tr><td>${esc(v.name)}</td><td>${v.price}/kWh</td><td><button class="del" data-a="delVariant" data-id="${v.id}">Remove</button></td></tr>`).join('')}</table></section>
+  <section id="charging-costs"><h3>Costs &amp; charging variants</h3>
+  <div class="cost-form">
+    <label>Base price per kWh<input id="cKwh" value="${S.costPerKwh}" inputmode="decimal"></label>
+    <label>Solar discount (${NOON[0]}:00–${NOON[1]}:00)<input id="cNoon" value="${S.noonDiscount}" inputmode="decimal"></label>
+    <button data-a="saveCost">Save pricing</button>
+  </div>
+  <div class="variant-form">
+    <input id="vName" placeholder="Variant name (e.g. Fast)"><input id="vPrice" placeholder="Price per kWh" inputmode="decimal">
+    <button class="sec" data-a="addVariant">Add variant</button>
+  </div>
+  <div class="table-scroll"><table>${S.variants.map(v=>`<tr><td>${esc(v.name)}</td><td>${v.price}/kWh</td><td><button class="del" data-a="delVariant" data-id="${v.id}">Remove</button></td></tr>`).join('')}</table></div></section>
 
-  <section><h3>Queue (first come, first served; manual override)</h3>
-  ${q.length?`<table>${q.map((x,i)=>`<tr><td>${i+1}</td><td>${esc(x.user)}</td><td>${x.type} - ${esc(x.model)}</td>
+  <section id="station-queue"><h3>Queue (first come, first served; manual override)</h3>
+  ${q.length?`<div class="table-scroll"><table>${q.map((x,i)=>`<tr><td>${i+1}</td><td>${esc(x.user)}</td><td>${x.type} - ${esc(x.model)}</td>
   <td><button class="sec" data-a="qMove" data-id="${x.id}" data-d="-1">Up</button><button class="sec" data-a="qMove" data-id="${x.id}" data-d="1">Down</button>
-  <button class="del" data-a="qDel" data-id="${x.id}">Remove</button></td></tr>`).join('')}</table>`:'<span class="muted">Queue is empty</span>'}</section>
+  <button class="del" data-a="qDel" data-id="${x.id}">Remove</button></td></tr>`).join('')}</table></div>`:'<span class="muted">Queue is empty</span>'}</section>
 
-  <section><h3>Active sessions</h3>
-  ${act.length?act.map(s=>`<div>${esc(s.user)} @ ${esc(S.slots.find(x=>x.id===s.slotId)?.name)} - ${s.status}${s.status==='charging'?` (${progress(s).pct.toFixed(0)}%)`:''}</div>`).join(''):'<span class="muted">None</span>'}</section>`;
+  <section id="active-sessions"><h3>Active sessions</h3>
+  ${act.length?act.map(s=>`<div class="session-entry"><span class="status-dot"></span><span>${esc(s.user)} <small>@ ${esc(S.slots.find(x=>x.id===s.slotId)?.name)}</small></span><strong>${s.status==='charging'?`${progress(s).pct.toFixed(0)}% charging`:'Assigned'}</strong></div>`).join(''):'<span class="muted">No active charging sessions</span>'}</section>`;
 }
 
 function stepper(n){
@@ -359,64 +545,147 @@ function stepper(n){
   return `<div class="steps">${L.map((x,i)=>`<span class="${i<n?'done':i===n?'on':''}">${i+1}. ${x}</span>`).join('')}</div>`;
 }
 
+function vehicleSetupView(profile,mandatory=false){
+  const models=VEHICLE_CATALOG[selectedVehicleCategory]||[];
+  const photoModel=models[vehiclePhotoIndex];
+  const photoIndex=vehiclePhotoIndex;
+  const setup=`<section id="driver-vehicle-setup" class="vehicle-onboarding">
+    ${stepper(profile?1:0)}
+    <span class="eyebrow">YOUR GARAGE</span>
+    <h1 id="vehicle-setup-title">${profile?'Your vehicle':'Choose your vehicle'}</h1>
+    <p class="muted">${profile?'Your selection is saved to this demo account. Choose another model any time.':'Pick a vehicle category, then swipe through the models and save one to your account.'}</p>
+    <div class="vehicle-category-picker" role="group" aria-label="Vehicle category">
+      ${VEHICLE_CATEGORIES.map(item=>`<button type="button" class="vehicle-category-choice ${selectedVehicleCategory===item.type?'active':''}" data-a="selectVehicleCategory" data-type="${item.type}" aria-pressed="${selectedVehicleCategory===item.type}">
+        <i data-lucide="${item.icon}" aria-hidden="true"></i><span>${item.label}</span>
+      </button>`).join('')}
+    </div>
+    <div class="vehicle-carousel-heading">
+      <div><span class="section-eyebrow">${selectedVehicleCategory.toUpperCase()} MODELS</span><h2>Find your ride</h2></div>
+      <div class="vehicle-carousel-controls">
+        <button type="button" class="vehicle-scroll-button" data-a="scrollVehicleModels" data-direction="-1" aria-label="Scroll to previous models"><i data-lucide="arrow-left" aria-hidden="true"></i></button>
+        <button type="button" class="vehicle-scroll-button" data-a="scrollVehicleModels" data-direction="1" aria-label="Scroll to more models"><i data-lucide="arrow-right" aria-hidden="true"></i></button>
+      </div>
+    </div>
+    <div id="vehicle-model-track" class="vehicle-model-track" tabindex="0" aria-label="Vehicle models. Scroll horizontally">
+      ${models.map((model,index)=>`<article class="vehicle-model-card ${selectedVehicleCategory==='Scooty'?'vehicle-scooty-card':''} ${profile?.name===model.name&&profile?.type===selectedVehicleCategory?'is-current':''}">
+        <button type="button" class="vehicle-model-photo" data-a="openVehiclePhoto" data-type="${selectedVehicleCategory}" data-index="${index}" aria-label="View ${esc(model.name)} image">
+          ${model.image?`<img src="${model.image}" alt="${esc(model.name)}" loading="lazy" decoding="async">`:`<span class="vehicle-model-icon"><i data-lucide="bike" aria-hidden="true"></i></span>`}
+          <span class="vehicle-photo-hint"><i data-lucide="expand" aria-hidden="true"></i> View image</span>
+        </button>
+        <div class="vehicle-model-info">
+          <span class="vehicle-model-kicker">${selectedVehicleCategory} · DEMO MODEL</span>
+          <h3>${esc(model.name)}</h3>
+          <p>${esc(model.note)}</p>
+          <div class="vehicle-model-specs"><span><strong>${esc(model.battery)}</strong><small>Battery</small></span><span><strong>${esc(model.range)}</strong><small>Est. range</small></span></div>
+          <button type="button" class="vehicle-model-select" data-a="saveVehicle" data-type="${selectedVehicleCategory}" data-index="${index}">${profile?.name===model.name&&profile?.type===selectedVehicleCategory?'Keep this vehicle':'Choose this model'}</button>
+        </div>
+      </article>`).join('')}
+    </div>
+    <p class="vehicle-demo-note"><i data-lucide="info" aria-hidden="true"></i> Model names and specifications are demo content.</p>
+    ${profile?'<button type="button" class="sec vehicle-back-button" data-section="driver-booking">Back to booking</button>':''}
+  </section>`;
+  let content=setup;
+  if(photoIndex!==null&&photoModel){
+    const photoMarkup=photoModel.image
+      ?`<img class="vehicle-lightbox-image" src="${photoModel.image}" alt="${esc(photoModel.name)}" decoding="async">`
+      :'<span class="vehicle-lightbox-icon"><i data-lucide="bike" aria-hidden="true"></i></span>';
+    content+=`<div class="vehicle-lightbox-backdrop">
+      <section class="vehicle-lightbox" role="dialog" aria-modal="true" aria-label="${esc(photoModel.name)} image viewer">
+        <div class="vehicle-lightbox-top"><span class="section-eyebrow">MODEL PREVIEW</span><button type="button" class="vehicle-lightbox-close" data-a="closeVehiclePhoto" aria-label="Close image viewer"><i data-lucide="x" aria-hidden="true"></i></button></div>
+        <div class="vehicle-lightbox-stage">
+          <button type="button" class="vehicle-lightbox-arrow" data-a="moveVehiclePhoto" data-direction="-1" aria-label="Previous vehicle"><i data-lucide="chevron-left" aria-hidden="true"></i></button>
+          ${photoMarkup}
+          <button type="button" class="vehicle-lightbox-arrow" data-a="moveVehiclePhoto" data-direction="1" aria-label="Next vehicle"><i data-lucide="chevron-right" aria-hidden="true"></i></button>
+        </div>
+        <div class="vehicle-lightbox-caption"><h2>${esc(photoModel.name)}</h2><p>${esc(photoModel.note)} · ${esc(photoModel.battery)} · ${esc(photoModel.range)} est.</p></div>
+        <div class="vehicle-photo-strip" aria-label="Scroll through vehicle images">
+          ${models.map((model,index)=>`<button type="button" class="vehicle-photo-thumb ${photoIndex===index?'active':''}" data-a="selectVehiclePhoto" data-index="${index}" aria-label="Show ${esc(model.name)}">
+            ${model.image?`<img src="${model.image}" alt="" loading="lazy" decoding="async">`:`<i data-lucide="bike" aria-hidden="true"></i>`}
+          </button>`).join('')}
+        </div>
+      </section>
+    </div>`;
+  }
+  if(!mandatory) return content;
+  return `<div class="vehicle-onboarding-overlay" role="dialog" aria-modal="true" aria-labelledby="vehicle-setup-title">
+    <header class="vehicle-onboarding-top">
+      <div class="vehicle-onboarding-brand"><img src="ohmies-ev-logo.png" alt=""><span><strong>THE OHMIES EV</strong><small>DRIVER SETUP</small></span></div>
+      <button type="button" class="vehicle-onboarding-logout" data-a="logout"><i data-lucide="log-out" aria-hidden="true"></i>Log out</button>
+    </header>
+    ${content}
+  </div>`;
+}
+
 function userView(){
   const notes=db.notices.filter(n=>n.user===auth.name);
-  let h = notes.length?`<section><h3>Notifications</h3>${notes.map(n=>`<div>${esc(n.msg)}</div>`).join('')}
+  let h = notes.length?`<section id="driver-notifications"><h3>Notifications</h3>${notes.map(n=>`<div class="notice-entry">${esc(n.msg)}</div>`).join('')}
     <button class="sec" data-a="clearNotes">Clear</button></section>`:'';
   const s=db.sessions.find(x=>x.user===auth.name&&(active(x)||x.status==='done'||x.status==='cancelled'));
   const q=db.queue.find(x=>x.user===auth.name);
+  const profile=driverProfile();
 
+  if(!profile||activeSection==='driver-vehicle-setup') return vehicleSetupView(profile);
   if(s&&s.status==='done')
-    return h+`<section>${stepper(7)}<h3>Charging complete</h3>Energy delivered ${money(s.energy)} kWh, amount ${money(s.cost)}.<br>
+    return h+`<section id="driver-receipt">${stepper(7)}<h3>Charging complete</h3>
+    <div class="receipt-summary"><div><span>Energy delivered</span><strong>${money(s.energy)} kWh</strong></div><div><span>Amount paid</span><strong>${money(s.cost)}</strong></div></div>
     <button data-a="closeDone">Finish</button></section>`;
   if(s&&s.status==='charging'){
     const p=progress(s), S=st(s.stationId);
-    return h+`<section>${stepper(5)}<h3>Charging in progress</h3>
-    ${esc(S.name)} | battery health ${s.health}% | target ${s.targetPct}% | amount ${money(s.cost)}
+    return h+`<section id="driver-live-session">${stepper(5)}<h3>Charging in progress</h3>
+    <div class="session-facts"><div><span>Charging station</span><strong>${esc(S.name)}</strong></div><div><span>Battery health</span><strong>${s.health}%</strong></div><div><span>Target charge</span><strong>${s.targetPct}%</strong></div><div><span>Estimated amount</span><strong>${money(s.cost)}</strong></div></div>
     <div class="prog"><i id="fill" style="width:${p.pct}%"></i></div>
     <b id="live">${p.pct.toFixed(1)}% - time remaining ${fmtTime(p.left)}</b><br>
     <button class="del" data-a="stopEarly">Stop charging</button></section>`;
   }
   if(s&&s.status==='assigned'){
     const S=st(s.stationId), sl=S.slots.find(x=>x.id===s.slotId);
-    return h+`<section>${stepper(4)}<h3>Vehicle assigned: ${esc(S.name)}, port ${esc(sl.name)} (${sl.kw} kW)</h3>
-    Battery level % <input id="bLevel" size="5" oninput="est()">
-    Battery health % <input id="bHealth" size="5">
-    ${S.variants.length?`Variant <select id="bVar" onchange="est()"><option value="">Standard</option>${S.variants.map(v=>`<option value="${v.id}">${esc(v.name)} (${v.price}/kWh)</option>`).join('')}</select>`:'<input id="bVar" type="hidden">'}
+    return h+`<section id="driver-assigned-port">${stepper(4)}<h3>Vehicle assigned: ${esc(S.name)}, port ${esc(sl.name)} (${sl.kw} kW)</h3>
+    <div class="battery-form">
+      <label>Battery level (%)<input id="bLevel" inputmode="decimal" oninput="est()"></label>
+      <label>Battery health (%)<input id="bHealth" inputmode="decimal"></label>
+      ${S.variants.length?`<label>Charging variant<select id="bVar" onchange="est()"><option value="">Standard</option>${S.variants.map(v=>`<option value="${v.id}">${esc(v.name)} (${v.price}/kWh)</option>`).join('')}</select></label>`:'<input id="bVar" type="hidden">'}
+    </div>
     <p id="est" class="muted">Recommended charge level: ${REC}%</p>
-    <button data-a="startCharge">Start charging to ${REC}%</button>
-    <button class="sec" data-a="cancelAssigned">Cancel</button></section>`;
+    <div class="form-actions"><button data-a="startCharge">Start charging to ${REC}%</button>
+    <button class="sec" data-a="cancelAssigned">Cancel</button></div></section>`;
   }
   if(q){
     const pos=db.queue.filter(x=>x.stationId===q.stationId).findIndex(x=>x.id===q.id)+1;
-    return h+`<section>${stepper(2)}<h3>Waiting in queue</h3>${esc(st(q.stationId)?.name)}: position ${pos}. No free slot right now.
-    <br><button class="sec" data-a="leaveQueue">Leave queue</button></section>`;
+    return h+`<section id="driver-queue">${stepper(2)}<h3>Waiting in queue</h3>
+    <div class="queue-summary"><div><span>Station</span><strong>${esc(st(q.stationId)?.name)}</strong></div><div><span>Your position</span><strong>${pos}</strong></div></div>
+    <p class="availability-note">No free slot right now. You will be notified when a port is assigned.</p>
+    <button class="sec" data-a="leaveQueue">Leave queue</button></section>`;
   }
   if(pv){
     const S=st(pv.stationId);
-    return h+`<section>${stepper(1)}<h3>Nearest station: ${esc(S.name)}</h3>
-    ${pv.km.toFixed(1)} km away | free slots: ${freeCount(S)}/${S.slots.length} | people in queue: ${db.queue.filter(x=>x.stationId===S.id).length}<br>
-    ${freeCount(S)?'A port will be assigned immediately.':'You will join the queue (first come, first served).'}<br>
+    return h+`<section id="driver-station-preview">${stepper(1)}<h3>Nearest station: ${esc(S.name)}</h3>
+    <div class="station-summary"><div><span>Distance</span><strong>${pv.km.toFixed(1)} km</strong></div><div><span>Available ports</span><strong>${freeCount(S)} / ${S.slots.length}</strong></div><div><span>People in queue</span><strong>${db.queue.filter(x=>x.stationId===S.id).length}</strong></div></div>
+    <p class="availability-note">${freeCount(S)?'A port will be assigned immediately.':'You will join the queue (first come, first served).'}</p>
     <button data-a="joinStation">Confirm</button><button class="sec" data-a="cancelPreview">Back</button></section>`;
   }
-  const type=userVehicleType, models=[];
+  const type=profile.type, models=[profile.name];
   db.stations.forEach(S=>S.models.filter(m=>m.type===type).forEach(m=>{ if(!models.includes(m.name)) models.push(m.name); }));
-  const vehicleTypes=[['Car','4-WHEELER','car-front'],['Scooty','2-WHEELER','bike'],['Bike','2-WHEELER','bike']];
-  return h+`<section class="driver-intro">${stepper(0)}<span class="eyebrow">EV DRIVER PORTAL</span><h1>Power your journey in seconds.</h1>
-  <p class="muted">Choose your vehicle, find a compatible charger, and get back on the road.</p>
-  <div class="vehicle-categories">${vehicleTypes.map(([name,category,label])=>`
-    <button class="vehicle-card ${type===name?'selected':''}" data-a="selectVehicle" data-type="${name}" aria-pressed="${type===name}">
-      <span class="vehicle-category">${category}</span>
-      <span class="vehicle-image-placeholder" role="img" aria-label="${name} image placeholder"><i data-lucide="${label}" aria-hidden="true"></i></span>
-      <strong>${name==='Car'?'Electric car':name==='Scooty'?'Electric scooty':'Electric bike'}</strong>
-      <small>Choose vehicle type</small>
-    </button>`).join('')}</div>
-  </section>
-  <section class="search-panel"><h2>Find your charging station</h2>
+  const profileModelIndex=(VEHICLE_CATALOG[type]||[]).findIndex(model=>model.name===profile.name);
+  const vehiclePicture=profile.image
+    ?`<img src="${profile.image}" alt="${esc(profile.name)}" loading="lazy" decoding="async">`
+    :'<i data-lucide="bike" aria-hidden="true"></i>';
+  return h+`<section id="driver-booking" class="driver-intro">${stepper(1)}<span class="eyebrow">EV DRIVER PORTAL</span><h1>Power your journey in seconds.</h1>
+  <p class="muted">Your vehicle is saved. Find a compatible charger and get back on the road.</p>
+  <div class="driver-saved-vehicle">
+    <button type="button" class="driver-saved-vehicle-photo" data-a="openVehiclePhoto" data-type="${type}" data-index="${profileModelIndex}" aria-label="View ${esc(profile.name)} image">${vehiclePicture}</button>
+    <div><span class="vehicle-model-kicker">YOUR SAVED VEHICLE</span><strong>${esc(profile.name)}</strong><small>${esc(profile.battery)} battery · ${esc(profile.range)} estimated range</small></div>
+    <button type="button" class="sec" data-section="driver-vehicle-setup">Change vehicle</button>
+  </div></section>
+  <section id="driver-station-search" class="search-panel"><h2>Find your charging station</h2>
+  <div class="map-heading"><div><span class="section-eyebrow">CHARGING NETWORK MAP</span><p id="station-map-status">Stations added by admins appear here. Select a marker for details.</p></div><strong id="station-map-count"></strong></div>
+  <div id="station-map" role="region" aria-label="Map of EV charging stations"></div>
   <div class="search-fields">
-    <label for="uModel">Vehicle model</label><select id="uModel">${models.map(m=>`<option>${esc(m)}</option>`).join('')||'<option value="">(no models yet)</option>'}</select>
-    <label for="uLat">Your location</label><div class="location-fields"><input id="uLat" placeholder="Latitude" inputmode="decimal"><input id="uLng" placeholder="Longitude" inputmode="decimal">
-    <button class="sec" data-a="geoUser">Use my location</button></div>
+    <label for="uModel">Vehicle model / charging compatibility</label><select id="uModel">${models.map(m=>`<option value="${esc(m)}" ${m===profile.name?'selected':''}>${esc(m)}${m===profile.name?' (your vehicle)':''}</option>`).join('')}</select>
+    <p class="vehicle-compatibility-note">A station must list this model under its supported vehicles to match your search.</p>
+    <div class="location-access">
+      <button class="sec" type="button" data-a="geoUser"><i data-lucide="map-pin" aria-hidden="true"></i><span>Your location</span></button>
+      <span id="user-location-status" aria-live="polite">Allow access to use your current location.</span>
+    </div>
     <button data-a="findStation">Find nearest station</button>
   </div></section>`;
 }
@@ -429,32 +698,200 @@ window.est=function(){
   $('est').textContent=`Charge ${l}% to ${REC}%: ${money(e)} kWh | estimated time ${fmtTime(e/sl.kw*3600000)} | amount ${money(e*price(S,val('bVar')))}`;
 };
 
+function roleSectionItems(){
+  if(!auth) return [];
+  if(auth.role==='head') return [
+    {id:'city-overview',icon:'landmark',title:'City overview'},
+    {id:'create-station',icon:'plus',title:'Create station'},
+    {id:'city-stations',icon:'map-pinned',title:'Stations & admins'}
+  ];
+  if(auth.role==='admin') return [
+    {id:'station-overview',icon:'plug-zap',title:'Station overview'},
+    {id:'maintenance-alerts',icon:'circle-alert',title:'Maintenance alerts'},
+    {id:'vehicle-models',icon:'car-front',title:'Vehicle models'},
+    {id:'charging-slots',icon:'plug',title:'Charging slots'},
+    {id:'charging-costs',icon:'credit-card',title:'Costs & variants'},
+    {id:'station-queue',icon:'list-ordered',title:'Queue'},
+    {id:'active-sessions',icon:'battery-charging',title:'Active sessions'}
+  ];
+
+  if(!driverProfile()) return [{id:'driver-vehicle-setup',icon:'car-front',title:'Choose your vehicle'}];
+  const items=[];
+  if(db.notices.some(n=>n.user===auth.name)) items.push({id:'driver-notifications',icon:'bell',title:'Notifications'});
+  const s=db.sessions.find(x=>x.user===auth.name&&(active(x)||x.status==='done'||x.status==='cancelled'));
+  const q=db.queue.find(x=>x.user===auth.name);
+  if(s&&s.status==='done') items.push({id:'driver-receipt',icon:'receipt',title:'Session receipt'});
+  else if(s&&s.status==='charging') items.push({id:'driver-live-session',icon:'zap',title:'Live session'});
+  else if(s&&s.status==='assigned') items.push({id:'driver-assigned-port',icon:'battery-charging',title:'Assigned port'});
+  else if(q) items.push({id:'driver-queue',icon:'list-ordered',title:'Queue status'});
+  else if(pv) items.push({id:'driver-station-preview',icon:'map-pin',title:'Review station'});
+  else items.push(
+    {id:'driver-booking',icon:'calendar-plus',title:'Book a slot'},
+    {id:'driver-station-search',icon:'map-pin',title:'Find a station'},
+    {id:'driver-vehicle-setup',icon:'car-front',title:'My vehicle'}
+  );
+  return items;
+}
+
+function destroyStationMap(){
+  if(stationMap){
+    stationMap.stop();
+    stationMap.remove();
+  }
+  stationMap=null;
+  stationMarkers=null;
+  slotMapPendingMarker=null;
+}
+
+function createStationMap(mapNode){
+  stationMap=window.L.map(mapNode,{scrollWheelZoom:false});
+  window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
+    maxZoom:19,
+    attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>'
+  }).addTo(stationMap);
+  stationMarkers=window.L.layerGroup().addTo(stationMap);
+}
+
+function refreshStationMap(){
+  const mapNode=$('station-map');
+  if(!mapNode) return;
+  const stations=db.stations.filter(s=>validLL(Number(s.lat),Number(s.lng)));
+  const count=$('station-map-count'), status=$('station-map-status');
+  if(count) count.textContent=`${stations.length} mapped station${stations.length===1?'':'s'}`;
+  if(status) status.textContent=userLocation
+    ?'Centered on your location. Select a nearby marker or zoom out to see more stations.'
+    :stations.length?'Select a marker to see station details.':'No stations with valid coordinates yet. Ask an admin to add locations.';
+  if(!window.L){
+    mapNode.innerHTML='<div class="map-load-error">The map could not load. Check your internet connection and reload.</div>';
+    return;
+  }
+  if(!stationMap){
+    createStationMap(mapNode);
+  } else {
+    stationMarkers.clearLayers();
+  }
+  const markerIcon=window.L.divIcon({
+    className:'station-map-marker',
+    html:'<span></span>',
+    iconSize:[22,22],
+    iconAnchor:[11,11]
+  });
+  const points=[];
+  stations.forEach(s=>{
+    const point=[Number(s.lat),Number(s.lng)];
+    points.push(point);
+    window.L.marker(point,{icon:markerIcon}).bindPopup(
+      `<strong>${esc(s.name)}</strong><br>${esc(s.city)}<br>${(s.slots||[]).length} charging port${(s.slots||[]).length===1?'':'s'}`
+    ).addTo(stationMarkers);
+  });
+  if(userLocation){
+    const userPoint=[userLocation.lat,userLocation.lng];
+    points.push(userPoint);
+    window.L.circleMarker(userPoint,{
+      radius:7,
+      color:'#ffffff',
+      weight:2,
+      fillColor:'#63a9ff',
+      fillOpacity:1
+    }).bindPopup('<strong>Your location</strong>').addTo(stationMarkers);
+  }
+  if(userLocation) stationMap.setView([userLocation.lat,userLocation.lng],16,{animate:false});
+  else if(points.length===1) stationMap.setView(points[0],14);
+  else if(points.length>1) stationMap.fitBounds(points,{padding:[24,24],maxZoom:13});
+  else stationMap.setView([15.3647,75.124],12);
+  requestAnimationFrame(()=>stationMap&&stationMap.invalidateSize());
+}
+
+function refreshAdminSlotMap(){
+  const mapNode=$('admin-slot-map'), S=st(auth.stationId);
+  if(!mapNode||!S) return;
+  const status=$('slot-map-status');
+  if(status) status.textContent=pendingSlotLocation
+    ?'Location selected. Enter the slot name and power, then add the charging slot.'
+    :'Click the map to set the new slot location. Location is optional.';
+  if(!window.L){
+    mapNode.innerHTML='<div class="map-load-error">The map could not load. Check your internet connection and reload.</div>';
+    return;
+  }
+  if(!stationMap) createStationMap(mapNode);
+  else stationMarkers.clearLayers();
+
+  const icon=window.L.divIcon({
+    className:'station-map-marker',
+    html:'<span></span>',
+    iconSize:[22,22],
+    iconAnchor:[11,11]
+  });
+  if(validLL(Number(S.lat),Number(S.lng))){
+    window.L.marker([Number(S.lat),Number(S.lng)],{icon})
+      .bindPopup(`<strong>${esc(S.name)}</strong><br>Station location`).addTo(stationMarkers);
+  }
+  (S.slots||[]).filter(sl=>sl.lat!=null&&sl.lng!=null&&validLL(Number(sl.lat),Number(sl.lng))).forEach(sl=>{
+    window.L.circleMarker([Number(sl.lat),Number(sl.lng)],{
+      radius:7,color:'#efffe9',weight:2,fillColor:'#61df35',fillOpacity:1
+    }).bindPopup(`<strong>${esc(sl.name)}</strong><br>${sl.kw} kW charging port`).addTo(stationMarkers);
+  });
+  if(pendingSlotLocation){
+    slotMapPendingMarker=window.L.circleMarker([pendingSlotLocation.lat,pendingSlotLocation.lng],{
+      radius:8,color:'#ffffff',weight:2,fillColor:'#63a9ff',fillOpacity:1
+    }).bindPopup('<strong>New slot location</strong>').addTo(stationMarkers);
+  }
+  const center=validLL(Number(S.lat),Number(S.lng))?[Number(S.lat),Number(S.lng)]:[15.3647,75.124];
+  stationMap.setView(center,validLL(Number(S.lat),Number(S.lng))?17:12);
+  stationMap.on('click',event=>{
+    pendingSlotLocation={lat:Number(event.latlng.lat.toFixed(6)),lng:Number(event.latlng.lng.toFixed(6))};
+    if(slotMapPendingMarker) stationMap.removeLayer(slotMapPendingMarker);
+    slotMapPendingMarker=window.L.circleMarker([pendingSlotLocation.lat,pendingSlotLocation.lng],{
+      radius:8,color:'#ffffff',weight:2,fillColor:'#63a9ff',fillOpacity:1
+    }).bindPopup('<strong>New slot location</strong>').addTo(stationMarkers);
+    const message=$('slot-map-status');
+    if(message) message.textContent='Location selected. Enter the slot name and power, then add the charging slot.';
+  });
+  requestAnimationFrame(()=>stationMap&&stationMap.invalidateSize());
+}
+
 function render(){
+  destroyStationMap();
+  if(auth?.role==='user'&&!driverProfile()){
+    $('app').innerHTML=vehicleSetupView(null,true);
+    if(window.lucide&&typeof window.lucide.createIcons==='function') window.lucide.createIcons();
+    return;
+  }
   const currentRole=auth?auth.role:'user';
-  const roleTitle=PORTAL_ROLES.find(role=>role.id===currentRole)?.title||'EV Driver';
+  const currentPortal=PORTAL_ROLES.find(role=>role.id===currentRole)||PORTAL_ROLES[0];
+  const roleTitle=currentPortal.title;
+  const sections=roleSectionItems();
+  if(!sections.some(item=>item.id===activeSection)) activeSection=sections[0]?.id||null;
+  const activeItem=sections.find(item=>item.id===activeSection);
+  const pageTitle=auth?(activeItem?.title||roleTitle):'Smart EV Network';
   const page=!auth?loginView():auth.role==='head'?headView():auth.role==='admin'?adminView():userView();
   $('app').innerHTML=`<div class="app-shell ${!auth?'auth-shell':''}">
     <aside class="sidebar">
       <a class="brand" href="#" aria-label="The Ohmies EV home"><img class="brand-logo" src="ohmies-ev-logo.png" alt=""><span><strong>THE OHMIES EV</strong><small>EV CHARGING NETWORK</small></span></a>
       <div class="network-status"><span class="status-dot"></span><span>${auth?'Demo account ready':'Choose a portal'}</span></div>
-      <p class="sidebar-label">YOUR PORTAL</p>
-      ${auth?`<nav class="role-nav" aria-label="Current portal">${PORTAL_ROLES.map(role=>`
-        <button class="role-link ${currentRole===role.id?'active':''}" disabled data-role="${role.id}" aria-current="${currentRole===role.id?'page':'false'}">
-          <span class="role-icon"><i data-lucide="${role.icon}" aria-hidden="true"></i></span><span class="role-copy"><strong>${role.title}</strong><small>${role.description}</small></span><span class="role-arrow"><i data-lucide="chevron-right" aria-hidden="true"></i></span>
-        </button>`).join('')}</nav>`:''}
+      ${auth?`<div class="active-portal"><span class="role-icon"><i data-lucide="${currentPortal.icon}" aria-hidden="true"></i></span><span><small>ACTIVE PORTAL</small><strong>${roleTitle}</strong></span></div>
+      <p class="sidebar-label">YOUR SECTIONS</p>
+      <nav class="section-nav" aria-label="${roleTitle} sections">${sections.map(item=>`
+        <button type="button" class="section-link ${activeSection===item.id?'active':''}" data-section="${item.id}" aria-current="${activeSection===item.id?'page':'false'}"><i data-lucide="${item.icon}" aria-hidden="true"></i><span>${item.title}</span></button>`).join('')}</nav>`:''}
       <div class="sidebar-bottom">
         <div class="sidebar-user"><span class="user-avatar"><i data-lucide="user-round" aria-hidden="true"></i></span><span><strong>${auth?esc(auth.name):'The Ohmies EV Portal'}</strong><small>${auth?roleTitle:'Hubballi–Dharwad Network'}</small></span></div>
         ${auth?'<button class="logout-button" data-a="logout"><i data-lucide="log-out" aria-hidden="true"></i>Log out</button>':'<p class="sidebar-note">Clean energy. Smarter journeys.</p>'}
       </div>
     </aside>
     <div class="workspace">
-      <header class="topbar"><div><span class="topbar-kicker">HUBBALLI–DHARWAD</span><strong>${auth?roleTitle:'Smart EV Network'}</strong></div>
+      <header class="topbar"><div><span class="topbar-kicker">HUBBALLI–DHARWAD</span><strong>${pageTitle}</strong></div>
         <span class="topbar-status"><span class="status-dot"></span>${auth?'Signed in':'Demo mode'}</span>
       </header>
       <div class="page-content page-${currentRole}">${page}</div>
       <footer class="page-footer"><span>THE OHMIES EV <i></i> SMART CHARGING NETWORK</span><span>Powering cleaner journeys</span></footer>
     </div>
   </div>`;
+  if(auth){
+    const content=$('app').querySelector('.page-content');
+    Array.from(content.children).forEach(view=>{ if(view.tagName==='SECTION') view.hidden=view.id!==activeSection; });
+  }
+  if(auth&&auth.role==='user'&&activeSection==='driver-station-search') refreshStationMap();
+  if(auth&&auth.role==='admin'&&activeSection==='charging-slots') refreshAdminSlotMap();
   if(window.lucide&&typeof window.lucide.createIcons==='function') window.lucide.createIcons();
 }
 render(); setInterval(tick,1000);
