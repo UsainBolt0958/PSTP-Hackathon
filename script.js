@@ -22,6 +22,13 @@ const st = id => db.stations.find(s=>s.id===id);
 const same = (a,b) => a.trim().toLowerCase()===b.trim().toLowerCase();
 let auth = JSON.parse(sessionStorage.getItem('auth')||'null');
 let pv = null;           // user's station preview {stationId, type, model, km}
+let userVehicleType = 'Car';
+let selectedLoginRole = '';
+const PORTAL_ROLES=[
+  {id:'user',icon:'car-front',title:'EV Driver',description:'Find a charger'},
+  {id:'admin',icon:'plug-zap',title:'Station Admin',description:'Manage a station'},
+  {id:'head',icon:'building-2',title:'City Super Admin',description:'Oversee the network'}
+];
 function setAuth(a){ auth=a; a?sessionStorage.setItem('auth',JSON.stringify(a)):sessionStorage.removeItem('auth'); }
 function say(t, bad){
   const d=document.createElement('div'); d.className=bad?'t-bad':'t-ok'; d.textContent=t;
@@ -105,19 +112,32 @@ function nearest(type, model, lat, lng){
 /* ============ ACTIONS ============ */
 const actions = {
   /* login */
-  roleChange(){ $('cityBox').style.display = val('role')==='head'?'':'none'; return 'skip'; },
-  login(){
-    const role=val('role'), name=val('uname'), city=val('ucity');
-    if(!name) return say('Enter your name / ID',1);
-    if(role==='head'){ if(!city) return say('Enter the city',1); return setAuth({role,name,city}); }
+  selectLoginRole(el){ selectedLoginRole=el.value; return 'nosave'; },
+  googleLogin(){
+    const role=selectedLoginRole;
+    if(!role) return say('Choose a portal before continuing with Google.',1);
+    const name=role==='admin'?'Demo Station Admin':role==='head'?'Demo City Admin':'Demo EV Driver';
+    const session={role,name};
+    if(role==='head') session.city='Hubballi-Dharwad';
     if(role==='admin'){
-      const mine=db.stations.filter(s=>same(s.admin,name));
-      if(!mine.length) return say('No station is assigned to this Admin. Ask the Head Admin.',1);
-      return setAuth({role,name:mine[0].admin,stationId:mine[0].id});
+      let station=db.stations.find(s=>same(s.admin,name));
+      if(!station){
+        station={
+          id:uid(), city:'Hubballi-Dharwad', name:'Demo Charging Hub',
+          lat:15.3647, lng:75.124, admin:name,
+          models:[{id:uid(),type:'Car',name:'Demo Electric Car',kwh:60}],
+          slots:[{id:uid(),name:'Bay 01',kw:60,status:'ok'}],
+          variants:[{id:uid(),name:'Standard',price:18}],
+          costPerKwh:18,noonDiscount:0
+        };
+        db.stations.push(station);
+      }
+      session.stationId=station.id;
     }
-    setAuth({role,name});
+    setAuth(session);
   },
-  logout(){ setAuth(null); pv=null; },
+  selectVehicle(el){ userVehicleType=el.dataset.type; pv=null; return 'nosave'; },
+  logout(){ setAuth(null); selectedLoginRole=''; pv=null; },
 
   /* Head Admin */
   geoHead(){ geo('sLat','sLng'); return 'skip'; },
@@ -251,12 +271,21 @@ window.addEventListener('storage', e=>{
 const badge = (t,c) => `<span class="tag ${c||''}">${t}</span>`;
 
 function loginView(){
-  return `<section><h3>Login</h3>
-  <select id="role" data-c="roleChange"><option value="head">Head Admin</option><option value="admin">Admin</option><option value="user">User</option></select>
-  <input id="uname" placeholder="Name / ID">
-  <span id="cityBox"><input id="ucity" placeholder="City"></span>
-  <button data-a="login">Login</button>
-  <p class="muted">Head Admin runs a city and creates stations. Admin must first be assigned to a station by the Head Admin.</p></section>`;
+  return `<section class="login-panel">
+  <div class="login-brand"><img class="login-brand-logo" src="ohmies-ev-logo.png" alt="The Ohmies EV"></div>
+  <span class="eyebrow">HUBBALLI–DHARWAD NETWORK</span>
+  <h1>Power your <span>journey.</span></h1>
+  <p class="login-description">Choose your portal, then continue with Google.</p>
+  <div class="login-form">
+    <label for="loginRole">Select your role</label>
+    <select id="loginRole" data-c="selectLoginRole">
+      <option value="" ${selectedLoginRole?'':'selected'}>Choose a portal</option>
+      ${PORTAL_ROLES.map(role=>`<option value="${role.id}" ${selectedLoginRole===role.id?'selected':''}>${role.title}</option>`).join('')}
+    </select>
+    <button class="google-signin" data-a="googleLogin" ${selectedLoginRole?'':'disabled'}><span class="google-mark" aria-hidden="true">G</span>Continue with Google</button>
+  </div>
+  <p class="demo-disclaimer"><strong>Demo mode:</strong> Google sign-in is simulated; Supabase authentication is not connected.</p>
+  </section>`;
 }
 
 function headView(){
@@ -370,14 +399,26 @@ function userView(){
     ${freeCount(S)?'A port will be assigned immediately.':'You will join the queue (first come, first served).'}<br>
     <button data-a="joinStation">Confirm</button><button class="sec" data-a="cancelPreview">Back</button></section>`;
   }
-  const type=$('uType')?.value||'Car', models=[];
+  const type=userVehicleType, models=[];
   db.stations.forEach(S=>S.models.filter(m=>m.type===type).forEach(m=>{ if(!models.includes(m.name)) models.push(m.name); }));
-  return h+`<section>${stepper(0)}<h3>Start charging</h3>
-  Vehicle type <select id="uType" data-c="rerender">${['Car','Scooty','Bike'].map(t=>`<option ${t===type?'selected':''}>${t}</option>`).join('')}</select>
-  Model <select id="uModel">${models.map(m=>`<option>${esc(m)}</option>`).join('')||'<option value="">(no models)</option>'}</select><br>
-  Your location <input id="uLat" placeholder="Latitude" size="10"><input id="uLng" placeholder="Longitude" size="10">
-  <button class="sec" data-a="geoUser">Use Location API</button><br>
-  <button data-a="findStation">Find nearest station</button></section>`;
+  const vehicleTypes=[['Car','4-WHEELER','car-front'],['Scooty','2-WHEELER','bike'],['Bike','2-WHEELER','bike']];
+  return h+`<section class="driver-intro">${stepper(0)}<span class="eyebrow">EV DRIVER PORTAL</span><h1>Power your journey in seconds.</h1>
+  <p class="muted">Choose your vehicle, find a compatible charger, and get back on the road.</p>
+  <div class="vehicle-categories">${vehicleTypes.map(([name,category,label])=>`
+    <button class="vehicle-card ${type===name?'selected':''}" data-a="selectVehicle" data-type="${name}" aria-pressed="${type===name}">
+      <span class="vehicle-category">${category}</span>
+      <span class="vehicle-image-placeholder" role="img" aria-label="${name} image placeholder"><i data-lucide="${label}" aria-hidden="true"></i></span>
+      <strong>${name==='Car'?'Electric car':name==='Scooty'?'Electric scooty':'Electric bike'}</strong>
+      <small>Choose vehicle type</small>
+    </button>`).join('')}</div>
+  </section>
+  <section class="search-panel"><h2>Find your charging station</h2>
+  <div class="search-fields">
+    <label for="uModel">Vehicle model</label><select id="uModel">${models.map(m=>`<option>${esc(m)}</option>`).join('')||'<option value="">(no models yet)</option>'}</select>
+    <label for="uLat">Your location</label><div class="location-fields"><input id="uLat" placeholder="Latitude" inputmode="decimal"><input id="uLng" placeholder="Longitude" inputmode="decimal">
+    <button class="sec" data-a="geoUser">Use my location</button></div>
+    <button data-a="findStation">Find nearest station</button>
+  </div></section>`;
 }
 window.est=function(){
   const s=db.sessions.find(x=>x.user===auth.name&&x.status==='assigned'); if(!s||!$('est')) return;
@@ -389,8 +430,31 @@ window.est=function(){
 };
 
 function render(){
-  $('bar').innerHTML = auth ? `${auth.role.toUpperCase()}: ${esc(auth.name)} <button class="sec" data-a="logout">Logout</button>` : '';
-  $('app').innerHTML = !auth ? loginView() : auth.role==='head' ? headView() : auth.role==='admin' ? adminView() : userView();
-  if(!auth) actions.roleChange();
+  const currentRole=auth?auth.role:'user';
+  const roleTitle=PORTAL_ROLES.find(role=>role.id===currentRole)?.title||'EV Driver';
+  const page=!auth?loginView():auth.role==='head'?headView():auth.role==='admin'?adminView():userView();
+  $('app').innerHTML=`<div class="app-shell ${!auth?'auth-shell':''}">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="The Ohmies EV home"><img class="brand-logo" src="ohmies-ev-logo.png" alt=""><span><strong>THE OHMIES EV</strong><small>EV CHARGING NETWORK</small></span></a>
+      <div class="network-status"><span class="status-dot"></span><span>${auth?'Demo account ready':'Choose a portal'}</span></div>
+      <p class="sidebar-label">YOUR PORTAL</p>
+      ${auth?`<nav class="role-nav" aria-label="Current portal">${PORTAL_ROLES.map(role=>`
+        <button class="role-link ${currentRole===role.id?'active':''}" disabled data-role="${role.id}" aria-current="${currentRole===role.id?'page':'false'}">
+          <span class="role-icon"><i data-lucide="${role.icon}" aria-hidden="true"></i></span><span class="role-copy"><strong>${role.title}</strong><small>${role.description}</small></span><span class="role-arrow"><i data-lucide="chevron-right" aria-hidden="true"></i></span>
+        </button>`).join('')}</nav>`:''}
+      <div class="sidebar-bottom">
+        <div class="sidebar-user"><span class="user-avatar"><i data-lucide="user-round" aria-hidden="true"></i></span><span><strong>${auth?esc(auth.name):'The Ohmies EV Portal'}</strong><small>${auth?roleTitle:'Hubballi–Dharwad Network'}</small></span></div>
+        ${auth?'<button class="logout-button" data-a="logout"><i data-lucide="log-out" aria-hidden="true"></i>Log out</button>':'<p class="sidebar-note">Clean energy. Smarter journeys.</p>'}
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar"><div><span class="topbar-kicker">HUBBALLI–DHARWAD</span><strong>${auth?roleTitle:'Smart EV Network'}</strong></div>
+        <span class="topbar-status"><span class="status-dot"></span>${auth?'Signed in':'Demo mode'}</span>
+      </header>
+      <div class="page-content page-${currentRole}">${page}</div>
+      <footer class="page-footer"><span>THE OHMIES EV <i></i> SMART CHARGING NETWORK</span><span>Powering cleaner journeys</span></footer>
+    </div>
+  </div>`;
+  if(window.lucide&&typeof window.lucide.createIcons==='function') window.lucide.createIcons();
 }
 render(); setInterval(tick,1000);
