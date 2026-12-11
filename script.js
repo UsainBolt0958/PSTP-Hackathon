@@ -197,7 +197,7 @@ const actions = {
     sessionStorage.setItem('requested_role',role);
     const {error}=await supabaseClient.auth.signInWithOAuth({
       provider:'google',
-      options:{redirectTo:window.location.origin}
+      options:{redirectTo:window.location.origin+window.location.pathname}
     });
     if(error) throw new Error(`Google sign-in failed. ${error.message}`);
     return 'skip';
@@ -443,7 +443,7 @@ function loginView(){
   <div class="login-brand"><img class="login-brand-logo" src="ohmies-ev-logo.png" alt="The Ohmies EV"></div>
   <span class="eyebrow">HUBBALLI–DHARWAD NETWORK</span>
   <h1>Power your <span>journey.</span></h1>
-  <p class="login-description">Choose your portal, then continue with Google.</p>
+  <p class="login-description">Choose your assigned portal, then sign in securely with Google.</p>
   <div class="login-form">
     <label for="loginRole">Select your role</label>
     <select id="loginRole" data-c="selectLoginRole">
@@ -452,7 +452,7 @@ function loginView(){
     </select>
     <button class="google-signin" data-a="googleLogin" ${selectedLoginRole?'':'disabled'}><span class="google-mark" aria-hidden="true">G</span>Continue with Google</button>
   </div>
-  <p class="demo-disclaimer"><strong>Demo mode:</strong> Google sign-in is simulated; Supabase authentication is not connected.</p>
+  <p class="demo-disclaimer">New accounts start as EV Drivers. Admin access is assigned by the network administrator.</p>
   </section>`;
 }
 
@@ -894,4 +894,6 @@ function render(){
   if(auth&&auth.role==='admin'&&activeSection==='charging-slots') refreshAdminSlotMap();
   if(window.lucide&&typeof window.lucide.createIcons==='function') window.lucide.createIcons();
 }
-render(); setInterval(tick,1000);
+render();
+initializeAuth().then(render).catch(error=>say(error.message||'Supabase could not be initialized.',1));
+setInterval(tick,1000);

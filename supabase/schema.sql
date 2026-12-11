@@ -11,6 +11,7 @@ create table if not exists public.profiles (
 
 alter table public.profiles enable row level security;
 
+drop policy if exists "Users can read their own profile" on public.profiles;
 create policy "Users can read their own profile"
   on public.profiles for select
   to authenticated
@@ -43,3 +44,6 @@ grant select on public.profiles to authenticated;
 
 comment on table public.profiles is
   'Application roles. Assign admin/head roles only through trusted SQL or an administrative backend.';
+
+-- After the target user signs in once, grant elevated access explicitly:
+-- update public.profiles set role = 'head' where email = 'admin@example.com';
