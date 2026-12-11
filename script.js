@@ -3,16 +3,17 @@ const SIM = 60;          // simulation speed: 1 real sec = 60 sim sec (remove wh
 const REC = 80;          // recommended charge %
 const NOON = [11, 14];   // solar noon window (hours)
 const KEY = 'ev_db_v2';
-const supabaseClient = window.supabase && window.SUPABASE_CONFIG
+const supabaseClient = window.supabase && window.SUPABASE_CONFIG?.mode==='supabase'
   ? window.supabase.createClient(window.SUPABASE_CONFIG.url, window.SUPABASE_CONFIG.publishableKey)
   : null;
 
 /* ============ STORE (swap load/save for backend calls) ============ */
-const empty = () => ({stations:[], queue:[], sessions:[], alerts:[], notices:[], revenue:[], driverProfiles:{}});
+const empty = () => ({stations:[], queue:[], sessions:[], alerts:[], notices:[], revenue:[], bookings:[], driverProfiles:{}});
 let db = empty();
 function load(){
   try{ db = Object.assign(empty(), JSON.parse(localStorage.getItem(KEY)||'{}')); }catch(e){ db = empty(); }
   if(!db.driverProfiles || typeof db.driverProfiles!=='object') db.driverProfiles={};
+  if(!Array.isArray(db.bookings)) db.bookings=[];
 }
 function save(){ localStorage.setItem(KEY, JSON.stringify(db)); }
 load();
@@ -33,10 +34,13 @@ let selectedLoginRole = '';
 let activeSection = null;
 let selectedVehicleCategory = 'Car';
 let vehiclePhotoIndex = null;
+let bookingDraft = null;
 let stationMap = null;
 let stationMarkers = null;
 let pendingSlotLocation = null;
 let slotMapPendingMarker = null;
+let pendingStationLocation = null;
+let headStationPendingMarker = null;
 const PORTAL_ROLES=[
   {id:'user',icon:'car-front',title:'EV Driver',description:'Find a charger'},
   {id:'admin',icon:'plug-zap',title:'Station Admin',description:'Manage a station'},
@@ -68,7 +72,14 @@ const VEHICLE_CATEGORIES=[
 ];
 const driverProfile = (name=auth?.name) => name && db.driverProfiles ? db.driverProfiles[name]||null : null;
 if(auth?.role==='user'&&driverProfile()) selectedVehicleCategory=driverProfile().type;
-function setAuth(a){ auth=a; }
+function setAuth(a){
+  auth=a;
+  if(window.SUPABASE_CONFIG?.mode==='static'){
+    a?sessionStorage.setItem('auth',JSON.stringify(a)):sessionStorage.removeItem('auth');
+  } else {
+    sessionStorage.removeItem('auth');
+  }
+}
 async function restoreAuth(session){
   if(!session?.user) { setAuth(null); return; }
   const {data,error}=await supabaseClient
@@ -93,6 +104,11 @@ async function restoreAuth(session){
   if(data.role==='user'&&!driverProfile()) activeSection='driver-vehicle-setup';
 }
 async function initializeAuth(){
+  if(window.SUPABASE_CONFIG?.mode==='static'){
+    const saved=sessionStorage.getItem('auth');
+    if(saved) setAuth(JSON.parse(saved));
+    return;
+  }
   if(!supabaseClient) return;
   const {data,error}=await supabaseClient.auth.getSession();
   if(error) throw new Error(`Could not restore Supabase session. ${error.message}`);
@@ -114,6 +130,10 @@ const fmtTime = ms => { const m=Math.max(1,Math.ceil(ms/60000)); return m>=60?`$
 const validLL = (a,b) => a>=-90&&a<=90&&b>=-180&&b<=180;
 function dist(a,b,c,d){ const R=6371,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);
   const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2; return 2*R*Math.asin(Math.sqrt(h)); }
+function basicDriveEstimate(straightLineKm){
+  const approximateRoadKm=straightLineKm*1.25;
+  return {distanceKm:approximateRoadKm,minutes:Math.max(1,Math.ceil(approximateRoadKm/30*60))};
+}
 function geo(latId,lngId){
   if(!navigator.geolocation) return say('Location API not available in this browser',1);
   navigator.geolocation.getCurrentPosition(
@@ -127,7 +147,76 @@ const slotBusy = (stId,slotId) => db.sessions.some(s=>s.stationId===stId && s.sl
 const freeSlot = S => S.slots.find(sl=>sl.status==='ok' && !slotBusy(S.id,sl.id));
 const freeCount = S => S.slots.filter(sl=>sl.status==='ok' && !slotBusy(S.id,sl.id)).length;
 const stationRev = id => db.revenue.filter(r=>r.stationId===id).reduce((a,r)=>a+r.amount,0);
-const userBusy = u => db.queue.some(q=>q.user===u) || db.sessions.some(s=>s.user===u&&(active(s)||s.status==='done'||s.status==='cancelled'));
+const upcomingBooking = u => db.bookings.find(b=>b.user===u&&b.status==='confirmed'&&Number(b.endAt)>Date.now());
+const userBusy = u => db.queue.some(q=>q.user===u) || db.sessions.some(s=>s.user===u&&(active(s)||s.status==='done'||s.status==='cancelled')) || !!upcomingBooking(u);
+function bookingTimeOptions(){
+  const step=30*60*1000, first=Math.ceil((Date.now()+1000)/step)*step;
+  return Array.from({length:48},(_,i)=>{
+    const startAt=first+i*step;
+    const label=bookingTimeLabel(startAt);
+    return `<option value="${startAt}">${esc(label)}</option>`;
+  });
+}
+function bookingTimeLabel(startAt){
+  return new Date(startAt).toLocaleString(undefined,{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+}
+function bookingEstimate(S,model,slot,currentPct,targetPct,variantId){
+  const energy=model.kwh*(targetPct-currentPct)/100;
+  const durationMs=energy/slot.kw*3600000;
+  return {energy,durationMs,cost:energy*price(S,variantId)};
+}
+function bookingSlotAvailable(S,slot,startAt,endAt){
+  if(startAt<=Date.now()||slot.status!=='ok'||slotBusy(S.id,slot.id)) return false;
+  return !db.bookings.some(b=>b.status==='confirmed'&&b.stationId===S.id&&b.slotId===slot.id&&Number(b.startAt)<endAt&&Number(b.endAt)>startAt);
+}
+function bookingSelection(){
+  const S=pv&&st(pv.stationId);
+  const model=S&&S.models.find(m=>m.type===pv.type&&m.name===pv.model);
+  const slot=S&&S.slots.find(sl=>sl.id===val('booking-slot'));
+  return {
+    S,model,slot,currentPct:num('charge-current'),targetPct:num('charge-target'),
+    startAt:Number(val('booking-time')),variantId:val('booking-variant')
+  };
+}
+function updateBookingEstimate(){
+  const output=$('booking-estimate');
+  if(!output) return;
+  const selection=bookingSelection();
+  const {S,model,slot,currentPct,targetPct,variantId}=selection;
+  if(bookingDraft){
+    bookingDraft=null;
+    if($('booking-payment')) $('booking-payment').hidden=true;
+    if($('booking-availability-status')){
+      $('booking-availability-status').dataset.state='idle';
+      $('booking-availability-status').textContent='Selections changed. Check availability again.';
+    }
+  }
+  if(!S||!model||!slot||!(model.kwh>0)||!(slot.kw>0)||!Number.isFinite(currentPct)||!Number.isFinite(targetPct)||
+    currentPct<0||currentPct>=100||targetPct<0||targetPct>100||targetPct<=currentPct){
+    output.textContent='Enter a current charge and a higher target to see the estimate.';
+    return;
+  }
+  const estimate=bookingEstimate(S,model,slot,currentPct,targetPct,variantId);
+  output.textContent=`Estimated ${money(estimate.energy)} kWh · ${fmtTime(estimate.durationMs)} at ${slot.kw} kW · ${money(estimate.cost)} total`;
+  const timeSelect=$('booking-time');
+  if(timeSelect){
+    Array.from(timeSelect.options).forEach(option=>{
+      const startAt=Number(option.value);
+      const available=bookingSlotAvailable(S,slot,startAt,startAt+estimate.durationMs);
+      option.textContent=`${bookingTimeLabel(startAt)} · ${available?'Available':'Not available'}`;
+      option.dataset.available=available?'true':'false';
+    });
+    const startAt=Number(timeSelect.value), endAt=startAt+estimate.durationMs;
+    const status=$('booking-availability-status');
+    if(status&&!bookingDraft){
+      const available=bookingSlotAvailable(S,slot,startAt,endAt);
+      status.dataset.state=available?'available':'unavailable';
+      status.textContent=available
+        ?'Selected time is available. Check availability to reserve it.'
+        :'Not available for this port and time. Choose a time marked Available.';
+    }
+  }
+}
 
 function pump(stationId){   // first come, first served
   const S = st(stationId); if(!S) return;
@@ -180,7 +269,7 @@ function setHealth(stationId, slotId, needsMaint){   // port health check result
   }
 }
 function nearest(type, model, lat, lng){
-  const c=db.stations.filter(S=>S.slots.length && S.models.some(m=>m.type===type&&m.name===model));
+  const c=db.stations.filter(S=>validLL(Number(S.lat),Number(S.lng))&&S.slots.length&&S.models.some(m=>m.type===type&&m.name===model));
   c.sort((a,b)=>dist(lat,lng,a.lat,a.lng)-dist(lat,lng,b.lat,b.lng));
   return c[0];
 }
@@ -192,6 +281,33 @@ const actions = {
   async googleLogin(){
     const role=selectedLoginRole;
     if(!role) return say('Choose a portal before continuing with Google.',1);
+    if(window.SUPABASE_CONFIG?.mode==='static'){
+      const name=role==='admin'?'Demo Station Admin':role==='head'?'Demo City Admin':'Demo EV Driver';
+      const session={role,name};
+      if(role==='head') session.city='Hubballi-Dharwad';
+      if(role==='admin'){
+        let station=db.stations.find(s=>same(s.admin,name));
+        if(!station){
+          station={
+            id:uid(), city:'Hubballi-Dharwad', name:'Demo Charging Hub',
+            lat:15.3647, lng:75.124, admin:name,
+            models:[{id:uid(),type:'Car',name:'Demo Electric Car',kwh:60}],
+            slots:[{id:uid(),name:'Bay 01',kw:60,status:'ok'}],
+            variants:[{id:uid(),name:'Standard',price:18}],
+            costPerKwh:18,noonDiscount:0
+          };
+          db.stations.push(station);
+        }
+        session.stationId=station.id;
+      }
+      setAuth(session);
+      if(role==='user'){
+        const profile=driverProfile(name);
+        selectedVehicleCategory=profile?.type||'Car';
+        activeSection=profile?'driver-booking':'driver-vehicle-setup';
+      }
+      return;
+    }
     if(!supabaseClient) return say('Supabase is not configured. Check supabase-config.js and reload.',1);
     if(location.protocol==='file:') return say('Open this app from localhost (HTTP) to use Google sign-in.',1);
     sessionStorage.setItem('requested_role',role);
@@ -248,12 +364,13 @@ const actions = {
   },
 
   /* Head Admin */
-  geoHead(){ geo('sLat','sLng'); return 'skip'; },
   createStation(){
-    const name=val('sName'), lat=num('sLat'), lng=num('sLng');
-    if(!name||isNaN(lat)||isNaN(lng)||!validLL(lat,lng)) return say('Valid station name and location required',1);
+    const name=val('sName'), location=pendingStationLocation;
+    if(!name) return say('Station name required',1);
+    if(!location||!validLL(location.lat,location.lng)) return say('Select a valid station location on the map',1);
     if(db.stations.some(s=>s.city===auth.city&&same(s.name,name))) return say('Station name already exists in this city',1);
-    db.stations.push({id:uid(), city:auth.city, name, lat, lng, admin:'', models:[], slots:[], variants:[], costPerKwh:0, noonDiscount:0});
+    db.stations.push({id:uid(), city:auth.city, name, lat:location.lat, lng:location.lng, admin:'', models:[], slots:[], variants:[], costPerKwh:0, noonDiscount:0});
+    pendingStationLocation=null;
     say('Station created. Now assign an Admin.');
   },
   assignAdmin(el){
@@ -363,7 +480,88 @@ const actions = {
     pv={stationId:S.id,type,model,km:dist(lat,lng,S.lat,S.lng)};
     return 'nosave';
   },
-  cancelPreview(){ pv=null; return 'nosave'; },
+  cancelPreview(){ pv=null; bookingDraft=null; return 'nosave'; },
+  checkBookingAvailability(){
+    const selection=bookingSelection();
+    const {S,model,slot,currentPct,targetPct,startAt,variantId}=selection;
+    const status=$('booking-availability-status'), payment=$('booking-payment');
+    bookingDraft=null;
+    if(payment) payment.hidden=true;
+    if(status) status.dataset.state='idle';
+    if(!S||!model||!slot){
+      say('Choose a vehicle model and charging port first.',1);
+      return 'skip';
+    }
+    if(!(model.kwh>0)||!(slot.kw>0)||!Number.isFinite(currentPct)||!Number.isFinite(targetPct)||
+      currentPct<0||currentPct>=100||targetPct<=currentPct||targetPct>100){
+      say('Enter a valid current charge and a higher target charge (0–100%).',1);
+      return 'skip';
+    }
+    if(!Number.isFinite(startAt)||startAt<=Date.now()){
+      say('Choose a future 30-minute time slot.',1);
+      return 'skip';
+    }
+    const estimate=bookingEstimate(S,model,slot,currentPct,targetPct,variantId);
+    const endAt=startAt+estimate.durationMs;
+    if(!bookingSlotAvailable(S,slot,startAt,endAt)){
+      if(status){
+        status.dataset.state='unavailable';
+        status.textContent='Not available — this port is in use, under maintenance, or already reserved at that time. Choose another port or time.';
+      }
+      say('Selected port is not available at that time.',1);
+      return 'skip';
+    }
+    bookingDraft={
+      stationId:S.id,slotId:slot.id,type:pv.type,model:model.name,
+      currentPct,targetPct,batteryKwh:model.kwh,energy:estimate.energy,
+      durationMs:estimate.durationMs,startAt,endAt,cost:estimate.cost,variantId
+    };
+    if(status){
+      status.dataset.state='available';
+      status.textContent=`Available — ${slot.name} is free for your selected time.`;
+    }
+    const summary=$('booking-payment-summary');
+    if(summary) summary.textContent=`Advance payment: ${money(estimate.cost)} for ${money(estimate.energy)} kWh. Estimated charging time: ${fmtTime(estimate.durationMs)}.`;
+    if(payment) payment.hidden=false;
+    return 'skip';
+  },
+  payAdvance(){
+    if(!bookingDraft){
+      say('Check the port availability before continuing to payment.',1);
+      return 'skip';
+    }
+    const S=st(bookingDraft.stationId), slot=S&&S.slots.find(sl=>sl.id===bookingDraft.slotId);
+    if(!S||!slot||bookingDraft.startAt<=Date.now()||!bookingSlotAvailable(S,slot,bookingDraft.startAt,bookingDraft.endAt)){
+      bookingDraft=null;
+      if($('booking-payment')) $('booking-payment').hidden=true;
+      if($('booking-availability-status')){
+        $('booking-availability-status').dataset.state='unavailable';
+        $('booking-availability-status').textContent='Not available — the selected time has passed or the port was just reserved. Please choose another time.';
+      }
+      say('This port is no longer available at the selected time.',1);
+      return 'skip';
+    }
+    if(db.queue.some(q=>q.user===auth.name)||db.sessions.some(s=>s.user===auth.name&&active(s))){
+      bookingDraft=null;
+      if($('booking-payment')) $('booking-payment').hidden=true;
+      say('You already have an active charging request.',1);
+      return 'skip';
+    }
+    db.bookings.push({
+      id:uid(),...bookingDraft,user:auth.name,status:'confirmed',
+      paymentStatus:'demo-paid',createdAt:Date.now()
+    });
+    bookingDraft=null;
+    pv=null;
+    activeSection='driver-booking-confirmation';
+    say('Booking confirmed. Demo advance payment completed; no real payment was processed.');
+  },
+  cancelBooking(){
+    const booking=upcomingBooking(auth.name);
+    if(booking) booking.status='cancelled';
+    bookingDraft=null;
+    say('Booking cancelled. No real payment was processed.');
+  },
   joinStation(){
     if(!pv) return 'skip';
     const S=st(pv.stationId), m=S&&S.models.find(m=>m.type===pv.type&&m.name===pv.model);
@@ -439,20 +637,21 @@ window.addEventListener('storage', e=>{
 const badge = (t,c) => `<span class="tag ${c||''}">${t}</span>`;
 
 function loginView(){
+  const isStatic=window.SUPABASE_CONFIG?.mode==='static';
   return `<section class="login-panel">
   <div class="login-brand"><img class="login-brand-logo" src="ohmies-ev-logo.png" alt="The Ohmies EV"></div>
   <span class="eyebrow">HUBBALLI–DHARWAD NETWORK</span>
   <h1>Power your <span>journey.</span></h1>
-  <p class="login-description">Choose your assigned portal, then sign in securely with Google.</p>
+  <p class="login-description">${isStatic?'Choose a portal to enter the local demo.':'Choose your assigned portal, then sign in securely with Google.'}</p>
   <div class="login-form">
     <label for="loginRole">Select your role</label>
     <select id="loginRole" data-c="selectLoginRole">
       <option value="" ${selectedLoginRole?'':'selected'}>Choose a portal</option>
       ${PORTAL_ROLES.map(role=>`<option value="${role.id}" ${selectedLoginRole===role.id?'selected':''}>${role.title}</option>`).join('')}
     </select>
-    <button class="google-signin" data-a="googleLogin" ${selectedLoginRole?'':'disabled'}><span class="google-mark" aria-hidden="true">G</span>Continue with Google</button>
+    <button class="google-signin" data-a="googleLogin" ${selectedLoginRole?'':'disabled'}>${isStatic?'Continue with demo':'<span class="google-mark" aria-hidden="true">G</span>Continue with Google'}</button>
   </div>
-  <p class="demo-disclaimer">New accounts start as EV Drivers. Admin access is assigned by the network administrator.</p>
+  <p class="demo-disclaimer">${isStatic?'<strong>Static mode:</strong> changes are saved in this browser only.':'New accounts start as EV Drivers. Admin access is assigned by the network administrator.'}</p>
   </section>`;
 }
 
@@ -462,8 +661,10 @@ function headView(){
   return `<section id="city-overview"><span class="section-eyebrow">NETWORK OVERVIEW</span><h3>City: ${esc(auth.city)} - total revenue ${money(total)}</h3></section>
   <section id="create-station"><h3>Create new station</h3>
   <input id="sName" placeholder="Station name">
-  <input id="sLat" placeholder="Latitude" size="10"><input id="sLng" placeholder="Longitude" size="10">
-  <button class="sec" data-a="geoHead">Select via Location API</button>
+  <div class="slot-map-panel">
+    <div class="slot-map-heading"><div><span class="section-eyebrow">PINPOINT STATION LOCATION</span><p id="head-station-location-status" aria-live="polite">Click the map to place a pin. Click again to move it.</p></div></div>
+    <div id="head-station-map" role="region" aria-label="Map for selecting a new station location"></div>
+  </div>
   <button data-a="createStation">Create station</button></section>
   <section id="city-stations"><h3>Stations &amp; Admins</h3>
   ${mine.length?`<div class="table-scroll"><table><tr><th>Station</th><th>Location</th><th>Slots</th><th>Admin</th><th>Revenue</th><th></th></tr>${mine.map(s=>`
@@ -620,11 +821,26 @@ function userView(){
   const notes=db.notices.filter(n=>n.user===auth.name);
   let h = notes.length?`<section id="driver-notifications"><h3>Notifications</h3>${notes.map(n=>`<div class="notice-entry">${esc(n.msg)}</div>`).join('')}
     <button class="sec" data-a="clearNotes">Clear</button></section>`:'';
+  const booking=upcomingBooking(auth.name);
   const s=db.sessions.find(x=>x.user===auth.name&&(active(x)||x.status==='done'||x.status==='cancelled'));
   const q=db.queue.find(x=>x.user===auth.name);
   const profile=driverProfile();
 
   if(!profile||activeSection==='driver-vehicle-setup') return vehicleSetupView(profile);
+  if(booking){
+    const S=st(booking.stationId), slot=S&&S.slots.find(sl=>sl.id===booking.slotId);
+    return h+`<section id="driver-booking-confirmation">${stepper(2)}<span class="section-eyebrow">ADVANCE BOOKING CONFIRMED</span><h3>${esc(S?.name||'Charging station')}</h3>
+    <div class="station-summary">
+      <div><span>Charging port</span><strong>${esc(slot?.name||'Unavailable')}</strong></div>
+      <div><span>Scheduled for</span><strong>${esc(new Date(booking.startAt).toLocaleString())}</strong></div>
+      <div><span>Vehicle</span><strong>${esc(booking.model)}</strong></div>
+      <div><span>Charge target</span><strong>${booking.currentPct}% → ${booking.targetPct}%</strong></div>
+      <div><span>Estimated time</span><strong>${fmtTime(booking.durationMs)}</strong></div>
+      <div><span>Advance payment</span><strong>${money(booking.cost)} · demo</strong></div>
+    </div>
+    <p class="availability-note">Your time is reserved. Payment is simulated only; no real charge was made.</p>
+    <button class="sec" data-a="cancelBooking">Cancel booking</button></section>`;
+  }
   if(s&&s.status==='done')
     return h+`<section id="driver-receipt">${stepper(7)}<h3>Charging complete</h3>
     <div class="receipt-summary"><div><span>Energy delivered</span><strong>${money(s.energy)} kWh</strong></div><div><span>Amount paid</span><strong>${money(s.cost)}</strong></div></div>
@@ -658,10 +874,36 @@ function userView(){
   }
   if(pv){
     const S=st(pv.stationId);
+    const model=S.models.find(m=>m.type===pv.type&&m.name===pv.model);
+    const drive=basicDriveEstimate(pv.km);
+    const slotOptions=S.slots.map(sl=>{
+      const state=sl.status!=='ok'?' · Maintenance':slotBusy(S.id,sl.id)?' · In use':'';
+      return `<option value="${esc(sl.id)}">${esc(sl.name)} · ${sl.kw} kW${state}</option>`;
+    }).join('');
     return h+`<section id="driver-station-preview">${stepper(1)}<h3>Nearest station: ${esc(S.name)}</h3>
-    <div class="station-summary"><div><span>Distance</span><strong>${pv.km.toFixed(1)} km</strong></div><div><span>Available ports</span><strong>${freeCount(S)} / ${S.slots.length}</strong></div><div><span>People in queue</span><strong>${db.queue.filter(x=>x.stationId===S.id).length}</strong></div></div>
-    <p class="availability-note">${freeCount(S)?'A port will be assigned immediately.':'You will join the queue (first come, first served).'}</p>
-    <button data-a="joinStation">Confirm</button><button class="sec" data-a="cancelPreview">Back</button></section>`;
+    <div class="station-summary"><div><span>Distance</span><strong>${pv.km.toFixed(1)} km</strong></div><div><span>Approx. route distance</span><strong>${drive.distanceKm.toFixed(1)} km</strong></div><div><span>Estimated travel time</span><strong>${fmtTime(drive.minutes*60000)}</strong></div><div><span>Available ports now</span><strong>${freeCount(S)} / ${S.slots.length}</strong></div><div><span>People in queue</span><strong>${db.queue.filter(x=>x.stationId===S.id).length}</strong></div></div>
+    <div class="map-heading"><div><span class="section-eyebrow">ROUTE PREVIEW</span><p id="station-map-status">Approximate route to the selected charging station.</p></div><strong id="station-map-count"></strong></div>
+    <div id="station-map" role="region" aria-label="Map route from your location to the selected charging station"></div>
+    <div class="charge-booking-panel">
+      <span class="section-eyebrow">SCHEDULE A CHARGE</span>
+      <div class="booking-form-grid">
+        <label>Charging port<select id="booking-slot" onchange="updateBookingEstimate()">${slotOptions}</select></label>
+        <label>Time slot<select id="booking-time" onchange="updateBookingEstimate()">${bookingTimeOptions().join('')}</select></label>
+        <label>Current charge (%)<input id="charge-current" type="number" min="0" max="99" value="20" inputmode="numeric" oninput="updateBookingEstimate()"></label>
+        <label>Target charge (%)<input id="charge-target" type="number" min="1" max="100" value="80" inputmode="numeric" oninput="updateBookingEstimate()"></label>
+        <label>Charging plan<select id="booking-variant" onchange="updateBookingEstimate()"><option value="">Standard</option>${S.variants.map(v=>`<option value="${esc(v.id)}">${esc(v.name)} (${money(v.price)}/kWh)</option>`).join('')}</select></label>
+      </div>
+      <p id="booking-estimate" class="booking-estimate" aria-live="polite"></p>
+      <p id="booking-availability-status" class="booking-availability-status" role="status">Check availability to reserve this port and time.</p>
+      <div id="booking-payment" class="advance-payment" hidden>
+        <p id="booking-payment-summary"></p>
+        <span>Advance payment is simulated; no real payment will be taken.</span>
+        <button data-a="payAdvance">Pay advance (demo)</button>
+      </div>
+      <button data-a="checkBookingAvailability">Check availability</button>
+    </div>
+    <p class="availability-note">${freeCount(S)?'A port may be assigned immediately for a live queue request.':'All ports are currently busy; you can still check a future time slot.'}</p>
+    <button class="sec" data-a="joinStation">Join live queue instead</button><button class="sec" data-a="cancelPreview">Back</button></section>`;
   }
   const type=profile.type, models=[profile.name];
   db.stations.forEach(S=>S.models.filter(m=>m.type===type).forEach(m=>{ if(!models.includes(m.name)) models.push(m.name); }));
@@ -718,6 +960,10 @@ function roleSectionItems(){
   if(!driverProfile()) return [{id:'driver-vehicle-setup',icon:'car-front',title:'Choose your vehicle'}];
   const items=[];
   if(db.notices.some(n=>n.user===auth.name)) items.push({id:'driver-notifications',icon:'bell',title:'Notifications'});
+  if(upcomingBooking(auth.name)){
+    items.push({id:'driver-booking-confirmation',icon:'calendar-check',title:'My booking'});
+    return items;
+  }
   const s=db.sessions.find(x=>x.user===auth.name&&(active(x)||x.status==='done'||x.status==='cancelled'));
   const q=db.queue.find(x=>x.user===auth.name);
   if(s&&s.status==='done') items.push({id:'driver-receipt',icon:'receipt',title:'Session receipt'});
@@ -741,6 +987,7 @@ function destroyStationMap(){
   stationMap=null;
   stationMarkers=null;
   slotMapPendingMarker=null;
+  headStationPendingMarker=null;
 }
 
 function createStationMap(mapNode){
@@ -756,9 +1003,13 @@ function refreshStationMap(){
   const mapNode=$('station-map');
   if(!mapNode) return;
   const stations=db.stations.filter(s=>validLL(Number(s.lat),Number(s.lng)));
+  const routeStation=pv&&stations.find(s=>s.id===pv.stationId);
+  const hasRoute=!!(userLocation&&routeStation);
   const count=$('station-map-count'), status=$('station-map-status');
   if(count) count.textContent=`${stations.length} mapped station${stations.length===1?'':'s'}`;
-  if(status) status.textContent=userLocation
+  if(status) status.textContent=hasRoute
+    ?'Basic route preview to the selected station. The line is direct; travel time assumes 30 km/h and does not include traffic.'
+    :userLocation
     ?'Centered on your location. Select a nearby marker or zoom out to see more stations.'
     :stations.length?'Select a marker to see station details.':'No stations with valid coordinates yet. Ask an admin to add locations.';
   if(!window.L){
@@ -795,7 +1046,14 @@ function refreshStationMap(){
       fillOpacity:1
     }).bindPopup('<strong>Your location</strong>').addTo(stationMarkers);
   }
-  if(userLocation) stationMap.setView([userLocation.lat,userLocation.lng],16,{animate:false});
+  if(hasRoute){
+    const destination=[Number(routeStation.lat),Number(routeStation.lng)];
+    window.L.polyline([[userLocation.lat,userLocation.lng],destination],{
+      color:'#63df35',weight:5,opacity:.9,dashArray:'10 8'
+    }).addTo(stationMarkers);
+    stationMap.fitBounds([[userLocation.lat,userLocation.lng],destination],{padding:[36,36],maxZoom:15});
+  }
+  else if(userLocation) stationMap.setView([userLocation.lat,userLocation.lng],16,{animate:false});
   else if(points.length===1) stationMap.setView(points[0],14);
   else if(points.length>1) stationMap.fitBounds(points,{padding:[24,24],maxZoom:13});
   else stationMap.setView([15.3647,75.124],12);
@@ -850,6 +1108,52 @@ function refreshAdminSlotMap(){
   requestAnimationFrame(()=>stationMap&&stationMap.invalidateSize());
 }
 
+function refreshHeadStationMap(){
+  const mapNode=$('head-station-map');
+  if(!mapNode) return;
+  const stations=db.stations.filter(s=>s.city===auth.city&&validLL(Number(s.lat),Number(s.lng)));
+  if(!window.L){
+    mapNode.innerHTML='<div class="map-load-error">The map could not load. Check your internet connection and reload.</div>';
+    return;
+  }
+  if(!stationMap) createStationMap(mapNode);
+  else stationMarkers.clearLayers();
+
+  const icon=window.L.divIcon({
+    className:'station-map-marker',
+    html:'<span></span>',
+    iconSize:[22,22],
+    iconAnchor:[11,11]
+  });
+  const points=[];
+  stations.forEach(s=>{
+    const point=[Number(s.lat),Number(s.lng)];
+    points.push(point);
+    window.L.marker(point,{icon}).bindPopup(`<strong>${esc(s.name)}</strong><br>${esc(s.city)}`).addTo(stationMarkers);
+  });
+  if(pendingStationLocation){
+    headStationPendingMarker=window.L.circleMarker([pendingStationLocation.lat,pendingStationLocation.lng],{
+      radius:8,color:'#ffffff',weight:2,fillColor:'#63a9ff',fillOpacity:1
+    }).bindPopup('<strong>New station location</strong>').addTo(stationMarkers);
+    points.push([pendingStationLocation.lat,pendingStationLocation.lng]);
+  }
+  const cityCenter=[15.3647,75.124];
+  if(pendingStationLocation) stationMap.setView([pendingStationLocation.lat,pendingStationLocation.lng],15);
+  else if(points.length===1) stationMap.setView(points[0],14);
+  else if(points.length>1) stationMap.fitBounds(points,{padding:[24,24],maxZoom:13});
+  else stationMap.setView(cityCenter,12);
+  stationMap.on('click',event=>{
+    pendingStationLocation={lat:Number(event.latlng.lat.toFixed(6)),lng:Number(event.latlng.lng.toFixed(6))};
+    if(headStationPendingMarker) stationMap.removeLayer(headStationPendingMarker);
+    headStationPendingMarker=window.L.circleMarker([pendingStationLocation.lat,pendingStationLocation.lng],{
+      radius:8,color:'#ffffff',weight:2,fillColor:'#63a9ff',fillOpacity:1
+    }).bindPopup('<strong>New station location</strong>').addTo(stationMarkers);
+    const status=$('head-station-location-status');
+    if(status) status.textContent=`Selected ${pendingStationLocation.lat}, ${pendingStationLocation.lng}. Click elsewhere to move the pin.`;
+  });
+  requestAnimationFrame(()=>stationMap&&stationMap.invalidateSize());
+}
+
 function render(){
   destroyStationMap();
   if(auth?.role==='user'&&!driverProfile()){
@@ -891,7 +1195,10 @@ function render(){
     Array.from(content.children).forEach(view=>{ if(view.tagName==='SECTION') view.hidden=view.id!==activeSection; });
   }
   if(auth&&auth.role==='user'&&activeSection==='driver-station-search') refreshStationMap();
+  if(auth&&auth.role==='user'&&activeSection==='driver-station-preview') refreshStationMap();
   if(auth&&auth.role==='admin'&&activeSection==='charging-slots') refreshAdminSlotMap();
+  if(auth&&auth.role==='head'&&activeSection==='create-station') refreshHeadStationMap();
+  if(auth&&auth.role==='user'&&activeSection==='driver-station-preview') updateBookingEstimate();
   if(window.lucide&&typeof window.lucide.createIcons==='function') window.lucide.createIcons();
 }
 render();

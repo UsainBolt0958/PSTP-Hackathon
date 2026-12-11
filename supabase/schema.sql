@@ -27,7 +27,7 @@ begin
   insert into public.profiles (id, email, full_name)
   values (
     new.id,
-    coalesce(new.email, ''),
+    coalesce(new.email, new.id::text),
     coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name', '')
   );
   return new;
@@ -38,6 +38,14 @@ drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
   after insert on auth.users
   for each row execute procedure public.create_profile_for_new_user();
+
+insert into public.profiles (id, email, full_name)
+select
+  id,
+  coalesce(email, id::text),
+  coalesce(raw_user_meta_data ->> 'full_name', raw_user_meta_data ->> 'name', '')
+from auth.users
+on conflict (id) do nothing;
 
 revoke all on public.profiles from anon, authenticated;
 grant select on public.profiles to authenticated;

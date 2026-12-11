@@ -591,6 +591,7 @@ td button { min-height: 34px; margin: 3px; padding: 6px 10px; font-size: 11px; }
   padding: clamp(20px, 3vw, 32px);
 }
 #create-station h3, #create-station input#sName { grid-column: 1 / -1; }
+#create-station .slot-map-panel, #create-station > button { grid-column: 1 / -1; }
 #create-station h3, #vehicle-models h3, #charging-slots h3, #charging-costs h3 { margin-bottom: 8px !important; }
 #create-station input, #create-station button { width: 100%; }
 .table-scroll {
@@ -716,12 +717,12 @@ td button { min-height: 34px; margin: 3px; padding: 6px 10px; font-size: 11px; }
   background: #0d100c;
 }
 #driver-notifications > button { margin-top: 8px; }
-#driver-receipt, #driver-live-session, #driver-assigned-port, #driver-queue, #driver-station-preview {
+#driver-receipt, #driver-live-session, #driver-assigned-port, #driver-queue, #driver-station-preview, #driver-booking-confirmation {
   width: 100%;
   max-width: none;
   padding: clamp(20px, 4vw, 34px) !important;
 }
-#driver-receipt > h3, #driver-live-session > h3, #driver-assigned-port > h3, #driver-queue > h3, #driver-station-preview > h3 {
+#driver-receipt > h3, #driver-live-session > h3, #driver-assigned-port > h3, #driver-queue > h3, #driver-station-preview > h3, #driver-booking-confirmation > h3 {
   margin: 22px 0 16px !important;
   font-size: clamp(20px, 2.6vw, 29px);
 }
@@ -744,6 +745,44 @@ td button { min-height: 34px; margin: 3px; padding: 6px 10px; font-size: 11px; }
 .receipt-summary span, .session-facts span, .queue-summary span, .station-summary span { color: var(--muted); font-size: 10px; font-weight: 750; letter-spacing: .5px; text-transform: uppercase; }
 .receipt-summary strong, .session-facts strong, .queue-summary strong, .station-summary strong { color: var(--pri); font-size: 18px; }
 .availability-note { margin: 0 0 14px; padding: 12px 14px; border-left: 2px solid var(--pri); background: #0d100c; color: #c4c9c1; }
+.charge-booking-panel {
+  display: grid;
+  gap: 14px;
+  margin: 20px 0;
+  padding: clamp(15px, 2.4vw, 22px);
+  border: 1px solid #293226;
+  border-radius: 12px;
+  background: #080a08;
+}
+.booking-form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.booking-form-grid label { display: grid; gap: 7px; color: #c6cbc3; font-size: 11px; font-weight: 700; }
+.booking-form-grid input, .booking-form-grid select { width: 100%; min-width: 0; }
+.booking-estimate, .booking-availability-status {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid #283127;
+  border-radius: 9px;
+  background: #0d100c;
+  color: #d3d8d0;
+}
+.booking-estimate { color: var(--pri); font-weight: 750; }
+.booking-availability-status[data-state="available"] { border-color: rgba(97, 223, 53, .45); color: var(--pri); }
+.booking-availability-status[data-state="unavailable"] { border-color: rgba(255, 119, 119, .45); color: var(--bad); }
+.advance-payment {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 14px;
+  border: 1px solid rgba(97, 223, 53, .35);
+  border-radius: 10px;
+  background: rgba(97, 223, 53, .06);
+}
+.advance-payment[hidden] { display: none; }
+.advance-payment p { margin: 0; color: var(--pri); font-weight: 750; }
+.advance-payment span { color: var(--muted); font-size: 10px; }
+.advance-payment button { grid-column: 2; grid-row: 1 / span 2; }
+#driver-booking-confirmation > button { margin-top: 8px; }
 #driver-live-session .prog { height: 14px; margin: 22px 0 12px; }
 #driver-live-session #live { display: inline-block; margin-bottom: 20px; font-size: 14px; }
 .battery-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 22px 0 14px; }
@@ -760,7 +799,7 @@ td button { min-height: 34px; margin: 3px; padding: 6px 10px; font-size: 11px; }
 .map-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 12px; }
 .map-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
 .map-heading > strong { flex: 0 0 auto; color: var(--pri); font-size: 11px; }
-#station-map, #admin-slot-map {
+#station-map, #admin-slot-map, #head-station-map {
   position: relative;
   z-index: 0;
   width: 100%;
@@ -771,17 +810,18 @@ td button { min-height: 34px; margin: 3px; padding: 6px 10px; font-size: 11px; }
   border-radius: 12px;
   background: #090b08;
 }
-#station-map.leaflet-container, #admin-slot-map.leaflet-container { font: inherit; }
+#station-map.leaflet-container, #admin-slot-map.leaflet-container, #head-station-map.leaflet-container { font: inherit; }
 #station-map .leaflet-popup-content-wrapper, #station-map .leaflet-popup-tip,
-#admin-slot-map .leaflet-popup-content-wrapper, #admin-slot-map .leaflet-popup-tip {
+#admin-slot-map .leaflet-popup-content-wrapper, #admin-slot-map .leaflet-popup-tip,
+#head-station-map .leaflet-popup-content-wrapper, #head-station-map .leaflet-popup-tip {
   border: 1px solid #303830;
   background: #0b0b0b;
   color: var(--txt);
 }
-#station-map .leaflet-popup-content, #admin-slot-map .leaflet-popup-content { line-height: 1.6; }
-#station-map .leaflet-popup-content strong, #admin-slot-map .leaflet-popup-content strong { color: var(--pri); }
-#station-map .leaflet-control-attribution, #admin-slot-map .leaflet-control-attribution { background: rgba(5, 5, 5, .82); color: #b6b6b6; }
-#station-map .leaflet-control-attribution a, #admin-slot-map .leaflet-control-attribution a { color: var(--pri); }
+#station-map .leaflet-popup-content, #admin-slot-map .leaflet-popup-content, #head-station-map .leaflet-popup-content { line-height: 1.6; }
+#station-map .leaflet-popup-content strong, #admin-slot-map .leaflet-popup-content strong, #head-station-map .leaflet-popup-content strong { color: var(--pri); }
+#station-map .leaflet-control-attribution, #admin-slot-map .leaflet-control-attribution, #head-station-map .leaflet-control-attribution { background: rgba(5, 5, 5, .82); color: #b6b6b6; }
+#station-map .leaflet-control-attribution a, #admin-slot-map .leaflet-control-attribution a, #head-station-map .leaflet-control-attribution a { color: var(--pri); }
 .station-map-marker { border: 0; background: transparent; }
 .station-map-marker span {
   display: block;
@@ -803,18 +843,22 @@ td button { min-height: 34px; margin: 3px; padding: 6px 10px; font-size: 11px; }
   #charging-costs .cost-form button { grid-column: 1 / -1; }
   #charging-costs .variant-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #charging-costs .variant-form button { grid-column: 1 / -1; }
+  .booking-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 680px) {
   #create-station { grid-template-columns: 1fr; }
   #create-station h3, #create-station input#sName { grid-column: 1; }
   .location-form, #vehicle-models .model-form, #charging-slots .slot-form,
   #charging-costs .cost-form, #charging-costs .variant-form, .battery-form { grid-template-columns: 1fr; }
+  .booking-form-grid { grid-template-columns: 1fr; }
   #charging-slots .slot-form button, #charging-costs .cost-form button, #charging-costs .variant-form button { grid-column: 1; }
   .form-actions { display: grid; grid-template-columns: 1fr; }
   .form-actions button { width: 100%; }
+  .advance-payment { grid-template-columns: 1fr; }
+  .advance-payment button { grid-column: 1; grid-row: auto; }
   .maintenance-entry { align-items: stretch; flex-direction: column; }
   .receipt-summary, .session-facts, .queue-summary, .station-summary { grid-template-columns: 1fr; }
-  #station-map, #admin-slot-map { height: 290px; }
+  #station-map, #admin-slot-map, #head-station-map { height: 290px; }
   .map-heading { align-items: flex-start; flex-direction: column; }
   .slot-map-heading { align-items: stretch; flex-direction: column; }
   .slot-map-heading button { align-self: flex-start; }

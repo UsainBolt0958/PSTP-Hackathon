@@ -1,4 +1,5 @@
 window.SUPABASE_CONFIG = {
+  mode: 'supabase',
   url: 'https://YOUR_PROJECT.supabase.co',
   publishableKey: 'YOUR_SUPABASE_PUBLISHABLE_KEY'
 };
